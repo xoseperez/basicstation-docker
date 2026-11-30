@@ -112,6 +112,32 @@ echo
 # -----------------------------------------------------------------------------
 
 clone_and_patch https://github.com/lorabasics/basicstation "v${BASICSTATION_VERSION}"
+
+# Station makes each deps/<name>/platform-<platform> tree, for its HALs and for
+# mbedTLS, only while that tree is missing: prep.sh clones it from
+# deps/<name>/git-repo and applies the dep's patches, and the makefiles leave
+# an existing tree as it is. In a reused checkout git clean keeps those trees,
+# because they are git clones and a nested repository needs -f twice, so a
+# second build would compile whatever the first one patched. They are removed
+# here, and every build makes them from the patches it was given. Each git-repo
+# stays, so the trees are cloned again without the network.
+#
+# Station's corecell HAL is built from the same patch series as the chip_id
+# tool, copied to where its prep.sh looks for it. Station pins sx1302_hal
+# V2.1.0 in its deps/lgw1302 makefile, so that series is copied whatever
+# SX1302_HAL_VERSION the chip_id tool is built from: another version's series
+# would go to a folder station never reads, and station would quietly build its
+# own single patch instead.
+STATION_SX1302_SERIES=patches/sx1302_hal.V2.1.0
+STATION_SX1302_DEST=basicstation/deps/lgw1302/V2.1.0-corecell
+if ! compgen -G "$STATION_SX1302_SERIES/*.patch" > /dev/null; then
+    echo "ERROR: no patches in $STATION_SX1302_SERIES"
+    exit 1
+fi
+rm -rf basicstation/deps/*/platform-* "$STATION_SX1302_DEST"
+mkdir -p "$STATION_SX1302_DEST"
+cp "$STATION_SX1302_SERIES"/*.patch "$STATION_SX1302_DEST"/
+
 pushd basicstation >> /dev/null
 
 print_header "Building BasicStation for v2"

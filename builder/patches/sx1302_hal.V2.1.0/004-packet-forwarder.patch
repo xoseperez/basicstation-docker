@@ -1,9 +1,15 @@
-Subject: RAKwireless packet forwarder changes
+Subject: Packet forwarder: require local_conf.json, set the clock from GPS
 
-The packet forwarder reads local_conf.json, sets the system clock from GPS
-time once, no longer prints the concentrator temperature and is quieter about
-GPS read errors. The image does not use this packet forwarder; the patch keeps
-the HAL tree as it has always been built here.
+From RAKwireless. It changes the packet forwarder only:
+- After global_conf.json, the forwarder reads local_conf.json from its
+  working directory, and exits if there is none. The file must hold a
+  "gateway_conf" object, whose keys override those of global_conf.json;
+  {"gateway_conf": {}} changes nothing.
+- Once GPS time is available, it sets the system clock from it, once, if
+  the two differ by 10 s or more. That needs the right to set the clock.
+- The status report no longer prints the concentrator temperature.
+- Two GPS warnings are commented out: a failed GPS time read and a failed
+  read() on the GPS port.
 
 diff --git a/packet_forwarder/src/lora_pkt_fwd.c b/packet_forwarder/src/lora_pkt_fwd.c
 index 53661de..05ce9f0 100644

@@ -1,9 +1,12 @@
 Subject: GNSS receivers on I2C
 
-lgw_gps_enable talks to a u-blox receiver on /dev/i2c-1 (address 0x42), as
-fitted to some RAKwireless boards, and over UART otherwise. Adds a test program
-for each. Only util_chip_id is copied from this build into the image, so this
-does not change what ships.
+From RAKwireless. When the GPS path is /dev/i2c-1, lgw_gps_enable talks to
+a u-blox receiver at I2C address 0x42, as fitted to some RAKwireless
+boards. Any other path is opened as a serial port, as before.
+lgw_gps_enable prints which of the two it uses.
+
+Adds two test programs, tst/test_loragw_gps_i2c.c and
+tst/test_loragw_gps_uart.c. Only the I2C one has a Makefile target.
 
 diff --git a/libloragw/Makefile b/libloragw/Makefile
 index 425bb48..2af7bac 100644

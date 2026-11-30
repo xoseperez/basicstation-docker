@@ -1,0 +1,46 @@
+Subject: corecell HAL: apply the patch series in deps/lgw1302/V2.1.0-corecell/
+
+Station patched sx1302_hal V2.1.0 for its corecell build with one file,
+V2.1.0-corecell.patch, so every further HAL change had to be written as an
+edit to that file. When a deps/lgw1302/V2.1.0-<platform>/ directory exists,
+prep.sh now applies every patch in it instead, in name order, and falls back
+to the single file when there is none. The build copies the same series the
+chip_id tool is built from into that directory before station builds.
+
+A patch that does not apply, from the series or the single file, and a series
+directory without patches, stop the build with the file's name. The
+half-patched tree is removed, because the makefile runs prep.sh only while
+the tree has no HAL headers and would otherwise build it as it is next time.
+
+diff --git a/deps/lgw1302/prep.sh b/deps/lgw1302/prep.sh
+index 011ac9d..aa506e4 100755
+--- a/deps/lgw1302/prep.sh
++++ b/deps/lgw1302/prep.sh
+@@ -46,8 +46,25 @@ if [[ ! -d platform-${platform} ]]; then
+     git clone -b ${lgwversion} git-repo platform-${platform}
+ 
+     cd platform-${platform}
+-    if [ -f ../${lgwversion}-${platform}.patch ]; then
++    # The makefile reruns this script only while platform-${platform} has no
++    # HAL headers, so a tree left half-patched here would be built as it is
++    # by the next make. Any failure removes it, and the next make starts over.
++    fail () {
++        echo "$1"
++        cd .. && rm -rf platform-${platform}
++        exit 1
++    }
++    series=../${lgwversion}-${platform}
++    if [[ -d ${series} ]]; then
++        # One patch per change, applied in name order.
++        patches=$(LC_ALL=C ls ${series}/*.patch 2>/dev/null) || true
++        [[ -n "${patches}" ]] || fail "No patches in ${series#../}"
++        for patch in ${patches}; do
++            echo "Applying ${patch##*/} ..."
++            git apply ${patch} || fail "${patch##*/} does not apply"
++        done
++    elif [ -f ../${lgwversion}-${platform}.patch ]; then
+         echo "Applying ${lgwversion}-${platform}.patch ..."
+-        git apply ../${lgwversion}-${platform}.patch
++        git apply ../${lgwversion}-${platform}.patch || fail "${lgwversion}-${platform}.patch does not apply"
+     fi
+ fi

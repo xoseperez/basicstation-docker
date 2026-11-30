@@ -1,8 +1,28 @@
-Subject: Basic Station's corecell changes, for the chip_id tool
+Subject: Corecell changes from Basic Station v2.0.6: log hooks and HAL fixes
 
-This is Basic Station v2.0.6's deps/lgw1302/V2.1.0-corecell.patch, byte for
-byte. The chip_id tool is built from this HAL tree, so it gets the same HAL
-changes that station's own corecell build gets.
+This is Semtech's deps/lgw1302/V2.1.0-corecell.patch from Basic Station
+v2.0.6, unchanged.
+
+It adds libloragw/inc/loragw_stationlog.h and routes most of the HAL's
+messages through the macros there:
+- built with -DSTATIONLOG, they call log_hal(level, fmt, ...) with a
+  "[function:line] " prefix; the program linking the library provides
+  log_hal;
+- built without it, the upstream lines it converts print only in a debug
+  build (DEBUG_HAL=1 and the like), and most lose their "ERROR: " or
+  "INFO: " prefix.
+
+Other changes:
+- libloragw/Makefile adds EXTRA_CFLAGS to CFLAGS;
+- with -DNODEBUG, the helpers in loragw_debug.c are empty functions;
+- the SPI speed can be set with the LORAGW_SPI_SPEED environment variable
+  (2 MHz when unset, as before);
+- the PPS capture is extended from the free-running counter read with it,
+  so it stays right across counter wraps without counting them itself;
+- for FSK, sx1302_tx_set_start_delay reports the default TX start delay
+  instead of 0;
+- LGW_LBT_ISSUE is defined, two register reads start from 0, the RX buffer
+  dump is one debug line, and opening the USB link no longer reseeds rand().
 
 diff --git a/libloragw/Makefile b/libloragw/Makefile
 index 881442f..425bb48 100644

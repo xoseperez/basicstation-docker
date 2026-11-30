@@ -1,0 +1,314 @@
+Subject: GPS time conversions on either side of the reference
+
+lgw_cnt2utc, lgw_cnt2gps, lgw_utc2cnt and lgw_gps2cnt convert between the
+concentrator's 32-bit microsecond counter and UTC or GPS time, relative to
+the last GPS time reference.
+
+- Counter to time: a counter value before the reference (a packet stamped
+  a few ms before the PPS pulse that refreshed the reference) came out about
+  71.6 minutes in the future, and a negative fraction gave an invalid
+  timespec. The counter value is now taken as the nearest one within
+  +/-2^31 us (about 35.8 min) of the reference, across the counter wrap.
+- Time to counter: a target before the reference, or 2^32 us or more after
+  it, went through an undefined conversion whose result depended on the CPU
+  (wrapped on x86_64, clamped to 0 on arm64), and could put a Class B
+  downlink about 71.6 minutes early. These calls now fail, without writing
+  the counter, when the target is before the reference or 2^31 us or more
+  after it.
+- Packet forwarder: a beacon slot that cannot be converted is rescheduled
+  from the next slot, with a warning, instead of being sent at a wrong
+  counter value.
+
+diff --git a/libloragw/inc/loragw_gps.h b/libloragw/inc/loragw_gps.h
+index a790a6b..733b6fd 100644
+--- a/libloragw/inc/loragw_gps.h
++++ b/libloragw/inc/loragw_gps.h
+@@ -184,6 +184,8 @@ int lgw_gps_sync(struct tref *ref, uint32_t count_us, struct timespec utc, struc
+ This function is typically used when a packet is received to transform the
+ internal counter-based timestamp in an absolute timestamp with an accuracy in
+ the order of a couple microseconds (ns resolution).
++count_us may be before or after the reference counter value: it is taken as the
++nearest value within +/-2^31 us (~35.8 min) of it, across the counter wrap.
+ */
+ int lgw_cnt2utc(struct tref ref, uint32_t count_us, struct timespec* utc);
+ 
+@@ -193,7 +195,9 @@ int lgw_cnt2utc(struct tref ref, uint32_t count_us, struct timespec* utc);
+ @param ref time reference structure required for time conversion
+ @param utc UTC time, with ns precision (leap seconds are ignored)
+ @param count_us pointer to store internal timestamp counter of LoRa concentrator
+-@return success if the function was able to convert UTC to timestamp
++@return success if the function was able to convert UTC to timestamp. Fails,
++without writing count_us, if the target is earlier than the reference or
++2^31 us (~35.8 min) or more after it.
+ 
+ This function is typically used when a packet must be sent at an accurate time
+ (eg. to send a piggy-back response after receiving a packet from a node) to
+@@ -212,6 +216,8 @@ int lgw_utc2cnt(struct tref ref,struct timespec utc, uint32_t* count_us);
+ This function is typically used when a packet is received to transform the
+ internal counter-based timestamp in an absolute timestamp with an accuracy in
+ the order of a millisecond.
++count_us may be before or after the reference counter value: it is taken as the
++nearest value within +/-2^31 us (~35.8 min) of it, across the counter wrap.
+ */
+ int lgw_cnt2gps(struct tref ref, uint32_t count_us, struct timespec* gps_time);
+ 
+@@ -221,7 +227,9 @@ int lgw_cnt2gps(struct tref ref, uint32_t count_us, struct timespec* gps_time);
+ @param ref time reference structure required for time conversion
+ @param gps_time GPS time, with ns precision (leap seconds are ignored)
+ @param count_us pointer to store internal timestamp counter of LoRa concentrator
+-@return success if the function was able to convert GPS time to timestamp
++@return success if the function was able to convert GPS time to timestamp.
++Fails, without writing count_us, if the target is earlier than the reference
++or 2^31 us (~35.8 min) or more after it.
+ 
+ This function is typically used when a packet must be sent at an accurate time
+ (eg. to send a piggy-back response after receiving a packet from a node) to
+diff --git a/libloragw/src/loragw_gps.c b/libloragw/src/loragw_gps.c
+index dcdd98e..0802abc 100644
+--- a/libloragw/src/loragw_gps.c
++++ b/libloragw/src/loragw_gps.c
+@@ -61,6 +61,7 @@ License: Revised BSD License, see LICENSE.TXT file include in the project
+ #define TS_CPS              1E6 /* count-per-second of the timestamp counter */
+ #define PLUS_10PPM          1.00001
+ #define MINUS_10PPM         0.99999
++#define CNT_HALF_RANGE      2147483648.0 /* 2^31: largest counter distance that is unambiguous in both directions */
+ #define DEFAULT_BAUDRATE    B9600
+ 
+ #define UBX_MSG_NAVTIMEGPS_LEN  16
+@@ -109,6 +110,14 @@ static bool match_label(const char *s, int s_size, const char *label, int size,
+ 
+ static int str_chop(char *s, int buff_size, char separator, int *idx_ary, int max_idx);
+ 
++static bool ref_is_valid(const struct tref *ref);
++
++static int64_t cnt_delta_us(uint32_t count_us, uint32_t ref_us);
++
++static void timespec_add_sec(const struct timespec *ref, double delta_sec, struct timespec *out);
++
++static int sec_to_cnt(const struct tref *ref, double delta_sec, uint32_t *count_us);
++
+ /* -------------------------------------------------------------------------- */
+ /* --- PRIVATE FUNCTIONS DEFINITION ----------------------------------------- */
+ 
+@@ -259,6 +268,92 @@ int str_chop(char *s, int buff_size, char separator, int *idx_ary, int max_idx)
+     return j;
+ }
+ 
++/* ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ */
++
++/*
++Check that a time reference can be used for conversions: it must have been set
++by a synchronization, and its clock error must be within the +/-10 ppm that the
++synchronization accepts. The range test is written in positive form so that a
++NaN clock error fails it as well.
++*/
++static bool ref_is_valid(const struct tref *ref) {
++    return (ref->systime != 0) && (ref->xtal_err >= MINUS_10PPM) && (ref->xtal_err <= PLUS_10PPM);
++}
++
++/* ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ */
++
++/*
++Signed distance in microseconds from the reference counter value to another
++counter value, in [-2^31, 2^31 - 1].
++The concentrator counter is 32-bit and wraps every ~71.6 minutes, so the
++difference of two values is only meaningful modulo 2^32. A packet can be
++stamped shortly before the PPS edge that produced the reference it is
++converted with: read as unsigned, a count 1 ms before the reference would look
++~71.6 minutes after it. Read as signed, the result is right on both sides of
++the reference and across the counter wrap, for distances below 2^31 us
++(~35.8 minutes). The explicit branch avoids converting a value of 2^31 or more
++to a signed 32-bit type, which is implementation-defined.
++*/
++static int64_t cnt_delta_us(uint32_t count_us, uint32_t ref_us) {
++    uint32_t d = count_us - ref_us;
++
++    return (d < 0x80000000u) ? (int64_t)d : (int64_t)d - (int64_t)0x100000000LL;
++}
++
++/* ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ */
++
++/*
++Add a signed number of seconds to a reference time, and normalize the result
++so that 0 <= tv_nsec < 1e9.
++With a negative delta the fractional part is negative too, and the reference's
++own tv_nsec is not guaranteed to be in range either (the GPS time derived from
++UBX messages can be slightly negative at the very start of a GPS week), so the
++nanoseconds are fully normalized rather than carried by at most one second.
++*/
++static void timespec_add_sec(const struct timespec *ref, double delta_sec, struct timespec *out) {
++    double intpart, fractpart;
++    int64_t sec, nsec;
++
++    fractpart = modf(delta_sec, &intpart); /* both parts carry the sign of delta_sec */
++    sec = (int64_t)ref->tv_sec + (int64_t)intpart;
++    nsec = (int64_t)ref->tv_nsec + (int64_t)(fractpart * 1E9);
++    sec += nsec / 1000000000;
++    nsec %= 1000000000;
++    if (nsec < 0) {
++        nsec += 1000000000;
++        sec -= 1;
++    }
++    out->tv_sec = (time_t)sec;
++    out->tv_nsec = (long)nsec;
++}
++
++/* ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ */
++
++/*
++Convert a distance in seconds after the reference time into a counter value.
++Converting a negative, too large or NaN double to an unsigned integer is
++undefined behaviour in C (x86_64 happens to wrap, arm64 clamps to 0), so the
++range is checked while the value is still a double, and only then converted.
++A target before the reference has no counter value. A target half the counter
++range (2^31 us, ~35.8 minutes) or more ahead is ambiguous: past a full wrap it
++would alias to a count just after the reference, and a GPS time far in the
++future would then be transmitted almost immediately. The test is written in
++positive form so that NaN is rejected as well.
++*/
++static int sec_to_cnt(const struct tref *ref, double delta_sec, uint32_t *count_us) {
++    double ticks;
++
++    ticks = delta_sec * TS_CPS * ref->xtal_err;
++    if (!((ticks >= 0.0) && (ticks < CNT_HALF_RANGE))) {
++        DEBUG_MSG("ERROR: TARGET TIME OUTSIDE THE RANGE COVERED BY THE TIME REFERENCE\n");
++        return LGW_GPS_ERROR;
++    }
++
++    *count_us = ref->count_us + (uint32_t)ticks; /* unsigned addition wraps with the counter */
++
++    return LGW_GPS_SUCCESS;
++}
++
+ /* -------------------------------------------------------------------------- */
+ /* --- PUBLIC FUNCTIONS DEFINITION ------------------------------------------ */
+ 
+@@ -815,28 +910,18 @@ int lgw_gps_sync(struct tref *ref, uint32_t count_us, struct timespec utc, struc
+ 
+ int lgw_cnt2utc(struct tref ref, uint32_t count_us, struct timespec *utc) {
+     double delta_sec;
+-    double intpart, fractpart;
+-    long tmp;
+ 
+     CHECK_NULL(utc);
+-    if ((ref.systime == 0) || (ref.xtal_err > PLUS_10PPM) || (ref.xtal_err < MINUS_10PPM)) {
++    if (!ref_is_valid(&ref)) {
+         DEBUG_MSG("ERROR: INVALID REFERENCE FOR CNT -> UTC CONVERSION\n");
+         return LGW_GPS_ERROR;
+     }
+ 
+-    /* calculate delta in seconds between reference count_us and target count_us */
+-    delta_sec = (double)(count_us - ref.count_us) / (TS_CPS * ref.xtal_err);
++    /* calculate the signed delta in seconds between reference count_us and target count_us */
++    delta_sec = (double)cnt_delta_us(count_us, ref.count_us) / (TS_CPS * ref.xtal_err);
+ 
+     /* now add that delta to reference UTC time */
+-    fractpart = modf (delta_sec , &intpart);
+-    tmp = ref.utc.tv_nsec + (long)(fractpart * 1E9);
+-    if (tmp < (long)1E9) { /* the nanosecond part doesn't overflow */
+-        utc->tv_sec = ref.utc.tv_sec + (time_t)intpart;
+-        utc->tv_nsec = tmp;
+-    } else { /* must carry one second */
+-        utc->tv_sec = ref.utc.tv_sec + (time_t)intpart + 1;
+-        utc->tv_nsec = tmp - (long)1E9;
+-    }
++    timespec_add_sec(&ref.utc, delta_sec, utc);
+ 
+     return LGW_GPS_SUCCESS;
+ }
+@@ -847,7 +932,7 @@ int lgw_utc2cnt(struct tref ref, struct timespec utc, uint32_t *count_us) {
+     double delta_sec;
+ 
+     CHECK_NULL(count_us);
+-    if ((ref.systime == 0) || (ref.xtal_err > PLUS_10PPM) || (ref.xtal_err < MINUS_10PPM)) {
++    if (!ref_is_valid(&ref)) {
+         DEBUG_MSG("ERROR: INVALID REFERENCE FOR UTC -> CNT CONVERSION\n");
+         return LGW_GPS_ERROR;
+     }
+@@ -857,37 +942,25 @@ int lgw_utc2cnt(struct tref ref, struct timespec utc, uint32_t *count_us) {
+     delta_sec += 1E-9 * (double)(utc.tv_nsec - ref.utc.tv_nsec);
+ 
+     /* now convert that to internal counter tics and add that to reference counter value */
+-    *count_us = ref.count_us + (uint32_t)(delta_sec * TS_CPS * ref.xtal_err);
+-
+-    return LGW_GPS_SUCCESS;
++    return sec_to_cnt(&ref, delta_sec, count_us);
+ }
+ 
+ /* ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ */
+ 
+ int lgw_cnt2gps(struct tref ref, uint32_t count_us, struct timespec *gps_time) {
+     double delta_sec;
+-    double intpart, fractpart;
+-    long tmp;
+ 
+     CHECK_NULL(gps_time);
+-    if ((ref.systime == 0) || (ref.xtal_err > PLUS_10PPM) || (ref.xtal_err < MINUS_10PPM)) {
++    if (!ref_is_valid(&ref)) {
+         DEBUG_MSG("ERROR: INVALID REFERENCE FOR CNT -> GPS CONVERSION\n");
+         return LGW_GPS_ERROR;
+     }
+ 
+-    /* calculate delta in milliseconds between reference count_us and target count_us */
+-    delta_sec = (double)(count_us - ref.count_us) / (TS_CPS * ref.xtal_err);
++    /* calculate the signed delta in seconds between reference count_us and target count_us */
++    delta_sec = (double)cnt_delta_us(count_us, ref.count_us) / (TS_CPS * ref.xtal_err);
+ 
+     /* now add that delta to reference GPS time */
+-    fractpart = modf (delta_sec , &intpart);
+-    tmp = ref.gps.tv_nsec + (long)(fractpart * 1E9);
+-    if (tmp < (long)1E9) { /* the nanosecond part doesn't overflow */
+-        gps_time->tv_sec = ref.gps.tv_sec + (time_t)intpart;
+-        gps_time->tv_nsec = tmp;
+-    } else { /* must carry one second */
+-        gps_time->tv_sec = ref.gps.tv_sec + (time_t)intpart + 1;
+-        gps_time->tv_nsec = tmp - (long)1E9;
+-    }
++    timespec_add_sec(&ref.gps, delta_sec, gps_time);
+ 
+     return LGW_GPS_SUCCESS;
+ }
+@@ -898,7 +971,7 @@ int lgw_gps2cnt(struct tref ref, struct timespec gps_time, uint32_t *count_us) {
+     double delta_sec;
+ 
+     CHECK_NULL(count_us);
+-    if ((ref.systime == 0) || (ref.xtal_err > PLUS_10PPM) || (ref.xtal_err < MINUS_10PPM)) {
++    if (!ref_is_valid(&ref)) {
+         DEBUG_MSG("ERROR: INVALID REFERENCE FOR GPS -> CNT CONVERSION\n");
+         return LGW_GPS_ERROR;
+     }
+@@ -908,9 +981,7 @@ int lgw_gps2cnt(struct tref ref, struct timespec gps_time, uint32_t *count_us) {
+     delta_sec += 1E-9 * (double)(gps_time.tv_nsec - ref.gps.tv_nsec);
+ 
+     /* now convert that to internal counter tics and add that to reference counter value */
+-    *count_us = ref.count_us + (uint32_t)(delta_sec * TS_CPS * ref.xtal_err);
+-
+-    return LGW_GPS_SUCCESS;
++    return sec_to_cnt(&ref, delta_sec, count_us);
+ }
+ 
+ /* --- EOF ------------------------------------------------------------------ */
+diff --git a/packet_forwarder/src/lora_pkt_fwd.c b/packet_forwarder/src/lora_pkt_fwd.c
+index 7a58273..7580146 100644
+--- a/packet_forwarder/src/lora_pkt_fwd.c
++++ b/packet_forwarder/src/lora_pkt_fwd.c
+@@ -2895,7 +2895,18 @@ void thread_down(void) {
+ #endif
+ 
+                     /* convert GPS time to concentrator time, and set packet counter for JiT trigger */
+-                    lgw_gps2cnt(time_reference_gps, next_beacon_gps_time, &(beacon_pkt.count_us));
++                    if (lgw_gps2cnt(time_reference_gps, next_beacon_gps_time, &(beacon_pkt.count_us)) != LGW_GPS_SUCCESS) {
++                        pthread_mutex_unlock(&mx_timeref);
++                        /* The slot has no counter value relative to the current GPS
++                           reference, typically because the last queued beacon predates
++                           a GPS outage and its successor is already in the past.
++                           Restart from the next slot after the reference on the next
++                           pass instead of retrying here, which could spin inside the
++                           downlink loop. */
++                        MSG("WARNING: [down] beacon slot (GPS time %lld) cannot be scheduled from the GPS reference, rescheduling\n", (long long)next_beacon_gps_time.tv_sec);
++                        last_beacon_gps_time.tv_sec = 0;
++                        break;
++                    }
+                     pthread_mutex_unlock(&mx_timeref);
+ 
+                     /* apply frequency correction to beacon TX frequency */

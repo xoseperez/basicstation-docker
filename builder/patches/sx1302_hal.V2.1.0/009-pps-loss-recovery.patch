@@ -1,0 +1,452 @@
+Subject: Recover cleanly from PPS loss
+
+When the PPS signal stops, the GPS time reference must stop being used, and
+be rebuilt once pulses return.
+
+HAL:
+- lgw_gps_sync invalidates the reference (systime set to 0) and returns an
+  error when the PPS capture counter has not moved while the time advanced,
+  that is when no new pulse was captured. A reference is then established
+  again only from two consecutive calls whose counter and time advanced
+  consistently, never from a single point.
+- The extension of the PPS capture across counter wraps stays as
+  001-station-corecell.patch makes it: each new capture is extended from the
+  free-running counter read with it, which stays right after an outage of
+  any length.
+
+Packet forwarder:
+- No beacon or GPS-timed packet is sent on an invalid reference. A beacon
+  already armed on PPS when the reference is lost is aborted. When the
+  reference is valid again, the beacons queued from the lost one are purged
+  (jit_purge_beacons) and the beacon schedule restarts.
+- A packet still scheduled on a chain is aborted before the next one is
+  sent, so a cancelled or stuck transmission never blocks the next.
+- The GPS thread logs one line per transition (reference established,
+  invalidated) instead of one per second, and the status report says when
+  there is no valid time reference.
+
+diff --git a/libloragw/inc/loragw_gps.h b/libloragw/inc/loragw_gps.h
+index 733b6fd..978b365 100644
+--- a/libloragw/inc/loragw_gps.h
++++ b/libloragw/inc/loragw_gps.h
+@@ -170,6 +170,10 @@ int lgw_gps_get(struct timespec *utc, struct timespec *gps_time, struct coord_s
+ @return success if timestamp was read and time reference could be refreshed
+ 
+ Set systime to 0 in ref to trigger initial synchronization.
++If count_us is the same as on the previous call while the time has advanced (no
++new PPS was captured), the reference is invalidated (systime set to 0) and an
++error is returned. With systime at 0, a new reference is only established from
++two consecutive calls whose counter and time advanced consistently.
+ */
+ int lgw_gps_sync(struct tref *ref, uint32_t count_us, struct timespec utc, struct timespec gps_time);
+ 
+diff --git a/libloragw/src/loragw_gps.c b/libloragw/src/loragw_gps.c
+index 0802abc..6887c74 100644
+--- a/libloragw/src/loragw_gps.c
++++ b/libloragw/src/loragw_gps.c
+@@ -841,13 +841,82 @@ int lgw_gps_sync(struct tref *ref, uint32_t count_us, struct timespec utc, struc
+     double cnt_diff; /* internal concentrator time difference (in seconds) */
+     double utc_diff; /* UTC time difference (in seconds) */
+     double slope; /* time slope between new reference and old reference (for sanity check) */
++    double prev_cnt_diff = 0.0; /* counter difference with the previous call (in seconds) */
++    double prev_utc_diff = 0.0; /* UTC difference with the previous call (in seconds) */
++    double acq_slope = 0.0; /* slope between the previous call and this one */
++    bool consistent;
+ 
+     bool aber_n0; /* is the update value for synchronization aberrant or not ? */
+     static bool aber_min1 = false; /* keep track of whether value at sync N-1 was aberrant or not  */
+     static bool aber_min2 = false; /* keep track of whether value at sync N-2 was aberrant or not  */
+ 
++    /* point passed on the previous call, accepted or not (like the flags above,
++       this supports one time reference per process) */
++    static bool prev_valid = false;
++    static uint32_t prev_cnt_us = 0;
++    static struct timespec prev_utc = { 0, 0 };
++
+     CHECK_NULL(ref);
+ 
++    if (prev_valid) {
++        prev_cnt_diff = (double)(count_us - prev_cnt_us) / (double)(TS_CPS);
++        prev_utc_diff = (double)(utc.tv_sec - prev_utc.tv_sec) + (1E-9 * (double)(utc.tv_nsec - prev_utc.tv_nsec));
++    }
++
++    if (prev_valid && (count_us == prev_cnt_us)) {
++        if (prev_utc_diff == 0) {
++            /* the same point twice (e.g. a repeated message): nothing new, keep everything as is */
++            DEBUG_MSG("Warning: repeated synchronization point ignored\n");
++            return LGW_GPS_ERROR;
++        }
++        /* The counter is the concentrator's capture of the last PPS pulse. If it
++           has not changed while the GPS time moved on, no pulse was captured, and
++           pairing that old capture with the new time would silently shift the
++           reference by the length of the outage. Invalidate the reference instead;
++           it is rebuilt once pulses are captured again. */
++        if (ref->systime != 0) {
++            DEBUG_MSG("Warning: no new PPS capture, time reference invalidated\n");
++        }
++        prev_utc = utc;
++        ref->systime = 0;
++        aber_min1 = false;
++        aber_min2 = false;
++        return LGW_GPS_ERROR;
++    }
++
++    if (ref->systime == 0) {
++        /* No valid reference. A single point is never trusted, since it cannot be
++           told apart from a counter that is not being captured at all: establish
++           the reference only from two consecutive points whose counter and time
++           both advanced at a plausible rate. */
++        consistent = false;
++        if (prev_valid && (prev_utc_diff > 0)) {
++            acq_slope = prev_cnt_diff / prev_utc_diff;
++            consistent = (acq_slope >= MINUS_10PPM) && (acq_slope <= PLUS_10PPM);
++        }
++        prev_valid = true;
++        prev_cnt_us = count_us;
++        prev_utc = utc;
++        if (!consistent) {
++            DEBUG_MSG("Note: waiting for a second consistent point to establish the time reference\n");
++            return LGW_GPS_ERROR;
++        }
++        ref->systime = time(NULL);
++        ref->count_us = count_us;
++        ref->utc.tv_sec = utc.tv_sec;
++        ref->utc.tv_nsec = utc.tv_nsec;
++        ref->gps.tv_sec = gps_time.tv_sec;
++        ref->gps.tv_nsec = gps_time.tv_nsec;
++        ref->xtal_err = acq_slope;
++        aber_min1 = false;
++        aber_min2 = false;
++        return LGW_GPS_SUCCESS;
++    }
++
++    prev_valid = true;
++    prev_cnt_us = count_us;
++    prev_utc = utc;
++
+     /* calculate the slope */
+ 
+     cnt_diff = (double)(count_us - ref->count_us) / (double)(TS_CPS); /* uncorrected by xtal_err */
+diff --git a/packet_forwarder/inc/jitqueue.h b/packet_forwarder/inc/jitqueue.h
+index 07168be..c908885 100644
+--- a/packet_forwarder/inc/jitqueue.h
++++ b/packet_forwarder/inc/jitqueue.h
+@@ -142,6 +142,17 @@ enough the current concentrator time.
+ */
+ enum jit_error_e jit_peek(struct jit_queue_s *queue, uint32_t time_us, int *pkt_idx);
+ 
++/**
++@brief Remove every beacon from a JiT queue.
++
++@param queue[in/out] Just in Time queue to be purged
++@return number of beacons removed
++
++This function is typically used when the GPS time reference was lost and is
++valid again: the queued beacons belong to the schedule computed before the loss.
++*/
++int jit_purge_beacons(struct jit_queue_s *queue);
++
+ /**
+ @brief Debug function to print the queue's content on console
+ 
+diff --git a/packet_forwarder/src/jitqueue.c b/packet_forwarder/src/jitqueue.c
+index 22ec701..be0499b 100644
+--- a/packet_forwarder/src/jitqueue.c
++++ b/packet_forwarder/src/jitqueue.c
+@@ -360,6 +360,45 @@ enum jit_error_e jit_dequeue(struct jit_queue_s *queue, int index, struct lgw_pk
+     return JIT_ERROR_OK;
+ }
+ 
++int jit_purge_beacons(struct jit_queue_s *queue) {
++    int i;
++    int nb_purged = 0;
++
++    if (queue == NULL) {
++        MSG("ERROR: invalid parameter\n");
++        return 0;
++    }
++
++    pthread_mutex_lock(&mx_jit_queue);
++
++    /* walk backwards so that moving the last node into a freed slot never skips a node */
++    for (i = (int)queue->num_pkt - 1; i >= 0; i--) {
++        if (queue->nodes[i].pkt_type == JIT_PKT_TYPE_BEACON) {
++            MSG("WARNING: --- Beacon purged (packet_time=%u) ---\n", queue->nodes[i].pkt.count_us);
++            queue->num_pkt--;
++            queue->num_beacon--;
++            nb_purged++;
++
++            /* Replace purged packet with last packet of the queue (already checked) */
++            if (i != (int)queue->num_pkt) {
++                memcpy(&(queue->nodes[i]), &(queue->nodes[queue->num_pkt]), sizeof(struct jit_node_s));
++            }
++            memset(&(queue->nodes[queue->num_pkt]), 0, sizeof(struct jit_node_s));
++        }
++    }
++
++    /* Sort queue in ascending order of packet timestamp */
++    jit_sort_queue(queue);
++
++    pthread_mutex_unlock(&mx_jit_queue);
++
++    if (nb_purged > 0) {
++        jit_print_queue(queue, false, DEBUG_JIT);
++    }
++
++    return nb_purged;
++}
++
+ enum jit_error_e jit_peek(struct jit_queue_s *queue, uint32_t time_us, int *pkt_idx) {
+     /* Return index of node containing a packet inline with given time */
+     int i = 0;
+diff --git a/packet_forwarder/src/lora_pkt_fwd.c b/packet_forwarder/src/lora_pkt_fwd.c
+index 7580146..3dad2f9 100644
+--- a/packet_forwarder/src/lora_pkt_fwd.c
++++ b/packet_forwarder/src/lora_pkt_fwd.c
+@@ -181,6 +181,7 @@ static bool gps_enabled = false; /* is GPS enabled on that gateway ? */
+ static pthread_mutex_t mx_timeref = PTHREAD_MUTEX_INITIALIZER; /* control access to GPS time reference */
+ static bool gps_ref_valid; /* is GPS reference acceptable (ie. not too old) */
+ static struct tref time_reference_gps; /* time reference used for GPS <-> timestamp conversion */
++static bool beacon_resync = false; /* an established GPS reference was lost: the beacon schedule must be rebuilt */
+ 
+ /* Reference coordinates, for broadcasting (beacon) */
+ static struct coord_s reference_coord;
+@@ -1949,6 +1950,8 @@ int main(int argc, char ** argv)
+             /* no need for mutex, display is not critical */
+             if (gps_ref_valid == true) {
+                 printf("# Valid time reference (age: %li sec)\n", (long)difftime(time(NULL), time_reference_gps.systime));
++            } else if (time_reference_gps.systime == 0) {
++                printf("# No valid time reference (waiting for consistent PPS captures)\n");
+             } else {
+                 printf("# Invalid time reference (age: %li sec)\n", (long)difftime(time(NULL), time_reference_gps.systime));
+             }
+@@ -2857,13 +2860,35 @@ void thread_down(void) {
+             msg_len = recv(sock_down, (void *)buff_down, (sizeof buff_down)-1, 0);
+             clock_gettime(CLOCK_MONOTONIC, &recv_time);
+ 
++            /* Rebuild the beacon schedule once the GPS reference is usable again after
++               a loss. Beacons queued before the loss were scheduled from the old
++               reference: purge them while the resync flag still makes the JiT thread
++               drop them, and clear the flag in the same critical section, so none of
++               them can be sent once the flag is down. Lock order: mx_timeref, then the
++               JiT queue lock (the JiT queue never takes mx_timeref). */
++            if (beacon_period != 0) {
++                int nb_purged = -1;
++                pthread_mutex_lock(&mx_timeref);
++                if ((beacon_resync == true) && (gps_ref_valid == true) && (time_reference_gps.systime != 0) && (xtal_correct_ok == true)) {
++                    nb_purged = jit_purge_beacons(&jit_queue[0]);
++                    last_beacon_gps_time.tv_sec = 0; /* next slot computed from the current reference */
++                    beacon_resync = false;
++                }
++                pthread_mutex_unlock(&mx_timeref);
++                if (nb_purged >= 0) {
++                    MSG("INFO: [down] GPS time reference valid again, %d queued beacon(s) purged, restarting beacon schedule\n", nb_purged);
++                }
++            }
++
+             /* Pre-allocate beacon slots in JiT queue, to check downlink collisions */
+             beacon_loop = JIT_NUM_BEACON_IN_QUEUE - jit_queue[0].num_beacon;
+             retry = 0;
+             while (beacon_loop && (beacon_period != 0)) {
+                 pthread_mutex_lock(&mx_timeref);
+-                /* Wait for GPS to be ready before inserting beacons in JiT queue */
+-                if ((gps_ref_valid == true) && (xtal_correct_ok == true)) {
++                /* Wait for GPS to be ready before inserting beacons in JiT queue, and
++                   for the schedule to be rebuilt if the reference was lost (the flag
++                   can be up for a moment before gps_ref_valid follows) */
++                if ((gps_ref_valid == true) && (beacon_resync == false) && (xtal_correct_ok == true)) {
+ 
+                     /* compute GPS time for next beacon to come      */
+                     /*   LoRaWAN: T = k*beacon_period + TBeaconDelay */
+@@ -3378,23 +3403,90 @@ void thread_jit(void) {
+     int pkt_index = -1;
+     uint32_t current_concentrator_time;
+     enum jit_error_e jit_result;
++    enum jit_error_e deq_result;
+     enum jit_pkt_type_e pkt_type;
+     uint8_t tx_status;
++    int abort_result;
++    bool ref_usable;
++    bool xcorr_ok;
++    bool armed_on_gps[LGW_RF_CHAIN_NB] = { false }; /* an ON_GPS packet was handed to the concentrator and may still wait for its pulse */
+     int i;
+ 
+     while (!exit_sig && !quit_sig) {
+         wait_ms(10);
+ 
+         for (i = 0; i < LGW_RF_CHAIN_NB; i++) {
++            /* A packet sent ON_GPS is armed in the concentrator and fires on the
++               next PPS pulse, whenever that comes. If the pulse it was armed for
++               never arrives, it would go out on the first pulse after PPS returns,
++               at the wrong time and carrying a stale GPS time. So once the time
++               reference is lost, cancel anything still armed on that chain. */
++            if (armed_on_gps[i] == true) {
++                pthread_mutex_lock(&mx_timeref);
++                ref_usable = (gps_ref_valid == true) && (beacon_resync == false) && (time_reference_gps.systime != 0);
++                pthread_mutex_unlock(&mx_timeref);
++                if (ref_usable == false) {
++                    abort_result = LGW_HAL_SUCCESS;
++                    pthread_mutex_lock(&mx_concent);
++                    result = lgw_status(i, TX_STATUS, &tx_status);
++                    if ((result == LGW_HAL_SUCCESS) && (tx_status == TX_SCHEDULED)) {
++                        abort_result = lgw_abort_tx(i);
++                    }
++                    pthread_mutex_unlock(&mx_concent);
++                    if (result != LGW_HAL_SUCCESS) {
++                        MSG("ERROR: [jit%d] lgw_status failed, cannot check for a beacon armed on PPS\n", i);
++                    } else if (tx_status == TX_SCHEDULED) {
++                        if (abort_result == LGW_HAL_SUCCESS) {
++                            MSG("WARNING: [jit%d] beacon armed on PPS aborted: GPS time reference lost before it fired\n", i);
++                        } else {
++                            MSG("ERROR: [jit%d] could not abort the beacon armed on PPS after the GPS time reference was lost\n", i);
++                        }
++                    }
++                    if (result == LGW_HAL_SUCCESS) {
++                        armed_on_gps[i] = false;
++                    }
++                }
++            }
++
+             /* transfer data and metadata to the concentrator, and schedule TX */
+             pthread_mutex_lock(&mx_concent);
+             lgw_get_instcnt(&current_concentrator_time);
+             pthread_mutex_unlock(&mx_concent);
++            /* The beacon loop purges old-schedule beacons and clears beacon_resync
++               under mx_timeref. Holding it from peek to the reference check keeps
++               the purge from running in between: it would otherwise shift the
++               queue under the peeked index, or clear the flag after an old beacon
++               was dequeued but before it was checked, letting that beacon out.
++               Lock order: mx_timeref, then the JiT queue lock. */
++            deq_result = JIT_ERROR_EMPTY;
++            pthread_mutex_lock(&mx_timeref);
+             jit_result = jit_peek(&jit_queue[i], current_concentrator_time, &pkt_index);
++            if ((jit_result == JIT_ERROR_OK) && (pkt_index > -1)) {
++                deq_result = jit_dequeue(&jit_queue[i], pkt_index, &pkt, &pkt_type);
++            }
++            ref_usable = (gps_ref_valid == true) && (beacon_resync == false) && (time_reference_gps.systime != 0);
++            pthread_mutex_unlock(&mx_timeref);
+             if (jit_result == JIT_ERROR_OK) {
+                 if (pkt_index > -1) {
+-                    jit_result = jit_dequeue(&jit_queue[i], pkt_index, &pkt, &pkt_type);
++                    jit_result = deq_result;
+                     if (jit_result == JIT_ERROR_OK) {
++                        /* A packet sent ON_GPS fires on the next pulse, so it is only on
++                           time if the reference it was scheduled from still holds. Drop it
++                           while there is no usable reference, or while the beacon schedule
++                           is waiting to be rebuilt after a loss. */
++                        if (pkt.tx_mode == ON_GPS) {
++                            pthread_mutex_lock(&mx_xcorr);
++                            xcorr_ok = xtal_correct_ok;
++                            pthread_mutex_unlock(&mx_xcorr);
++                            if ((ref_usable == false) || (xcorr_ok == false)) {
++                                MSG("WARNING: [jit%d] beacon dropped (count_us=%u): GPS time reference not valid\n", i, pkt.count_us);
++                                pthread_mutex_lock(&mx_meas_dw);
++                                meas_nb_beacon_rejected += 1;
++                                pthread_mutex_unlock(&mx_meas_dw);
++                                continue;
++                            }
++                        }
++
+                         /* update beacon stats */
+                         if (pkt_type == JIT_PKT_TYPE_BEACON) {
+                             /* Compensate breacon frequency with xtal error */
+@@ -3410,9 +3502,16 @@ void thread_jit(void) {
+                             MSG("INFO: Beacon dequeued (count_us=%u)\n", pkt.count_us);
+                         }
+ 
+-                        /* check if concentrator is free for sending new packet */
++                        /* check if concentrator is free for sending new packet. A packet
++                           still waiting for its trigger would otherwise stay armed underneath
++                           the new one; cancel it in the same concentrator access, and if it
++                           cannot be cancelled the chain's state is unknown, so don't send. */
++                        abort_result = LGW_HAL_SUCCESS;
+                         pthread_mutex_lock(&mx_concent); /* may have to wait for a fetch to finish */
+                         result = lgw_status(pkt.rf_chain, TX_STATUS, &tx_status);
++                        if ((result == LGW_HAL_SUCCESS) && (tx_status == TX_SCHEDULED)) {
++                            abort_result = lgw_abort_tx(pkt.rf_chain);
++                        }
+                         pthread_mutex_unlock(&mx_concent); /* free concentrator ASAP */
+                         if (result == LGW_HAL_ERROR) {
+                             MSG("WARNING: [jit%d] lgw_status failed\n", i);
+@@ -3422,10 +3521,18 @@ void thread_jit(void) {
+                                 print_tx_status(tx_status);
+                                 continue;
+                             } else if (tx_status == TX_SCHEDULED) {
+-                                MSG("WARNING: a downlink was already scheduled on rf_chain %d, overwritting it...\n", i);
+-                                print_tx_status(tx_status);
++                                if (abort_result != LGW_HAL_SUCCESS) {
++                                    MSG("ERROR: [jit%d] could not abort the packet scheduled on rf_chain %d, new packet not sent\n", i, pkt.rf_chain);
++                                    pthread_mutex_lock(&mx_meas_dw);
++                                    meas_nb_tx_fail += 1;
++                                    pthread_mutex_unlock(&mx_meas_dw);
++                                    continue;
++                                }
++                                MSG("WARNING: [jit%d] a packet was still scheduled on rf_chain %d, aborted it before sending the next one\n", i, pkt.rf_chain);
++                                armed_on_gps[pkt.rf_chain] = false;
+                             } else {
+-                                /* Nothing to do */
++                                /* nothing armed on this chain any more */
++                                armed_on_gps[pkt.rf_chain] = false;
+                             }
+                         }
+ 
+@@ -3446,6 +3553,7 @@ void thread_jit(void) {
+                             MSG("WARNING: [jit] lgw_send failed on rf_chain %d\n", i);
+                             continue;
+                         } else {
++                            armed_on_gps[pkt.rf_chain] = (pkt.tx_mode == ON_GPS);
+                             pthread_mutex_lock(&mx_meas_dw);
+                             meas_nb_tx_ok += 1;
+                             pthread_mutex_unlock(&mx_meas_dw);
+@@ -3515,9 +3623,11 @@ static void modify_os_time(const uint32_t ppm_tstamp)
+ /* --- THREAD 4: PARSE GPS MESSAGE AND KEEP GATEWAY IN SYNC ----------------- */
+ 
+ static void gps_process_sync(void) {
++    static bool ref_established = false; /* a reference was established and has not been lost since */
+     struct timespec gps_time;
+     struct timespec utc;
+     uint32_t trig_tstamp; /* concentrator timestamp associated with PPM pulse */
++    bool no_ref;
+     int i = lgw_gps_get(&utc, &gps_time, NULL, NULL);
+ 
+     /* get GPS time for synchronization */
+@@ -3539,8 +3649,27 @@ static void gps_process_sync(void) {
+     pthread_mutex_lock(&mx_timeref);
+     i = lgw_gps_sync(&time_reference_gps, trig_tstamp, utc, gps_time);
+     modify_os_time(trig_tstamp);
++    /* the HAL clears systime when the PPS capture stopped advancing; while it is
++       0 there is no usable reference (either never established, or lost) */
++    no_ref = (time_reference_gps.systime == 0);
++    if ((i != LGW_GPS_SUCCESS) && no_ref && ref_established) {
++        /* beacons queued so far were computed from the lost reference */
++        beacon_resync = true;
++    }
+     pthread_mutex_unlock(&mx_timeref);
+-    if (i != LGW_GPS_SUCCESS) {
++
++    /* one log line per transition rather than one per second */
++    if (i == LGW_GPS_SUCCESS) {
++        if (ref_established == false) {
++            MSG("INFO: [gps] GPS time reference established\n");
++            ref_established = true;
++        }
++    } else if (no_ref) {
++        if (ref_established == true) {
++            MSG("WARNING: [gps] no new PPS captured by the concentrator, GPS time reference invalidated\n");
++            ref_established = false;
++        }
++    } else {
+         MSG("WARNING: [gps] GPS out of sync, keeping previous time reference\n");
+     }
+ }
+@@ -3702,6 +3831,10 @@ void thread_valid(void) {
+             //printf("XTAL err: %.15lf (1/XTAL_err:%.15lf)\n", xtal_err_cpy, 1/xtal_err_cpy); // DEBUG
+         } else {
+             /* time ref is too old, invalidate */
++            if (gps_ref_valid == true) {
++                /* beacons queued so far were computed from the lost reference */
++                beacon_resync = true;
++            }
+             gps_ref_valid = false;
+             ref_valid_local = false;
+         }

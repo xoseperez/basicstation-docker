@@ -1,0 +1,153 @@
+Subject: Beacon power as EIRP, airtime rounded up, NMEA label bound
+
+Three small fixes.
+
+- Packet forwarder: beacon_power is treated as radiated power (EIRP), like
+  the "powe" field of downlinks, so the beacon is sent at
+  beacon_power - antenna_gain conducted. At start-up the forwarder reports
+  the conducted power and the TX gain table entry that will be used, and
+  warns when the conducted power is below the whole table: the beacon then
+  goes out at table entry 0, above the configured EIRP.
+  If you lowered beacon_power by hand to make up for the antenna gain,
+  raise it back to the intended EIRP, or the beacon will be weaker by the
+  antenna gain.
+- lgw_time_on_air rounds LoRa airtime up to the next millisecond instead of
+  to the nearest one. Its callers use it as an upper bound (the LBT maximum
+  transmit time, the JIT queue's collision window), and rounding to nearest
+  could report up to 0.5 ms less than the packet lasts.
+- The NMEA label matcher never reads past the end of the received buffer,
+  which is not NUL-terminated.
+
+diff --git a/libloragw/src/loragw_gps.c b/libloragw/src/loragw_gps.c
+index 192521d..dcdd98e 100644
+--- a/libloragw/src/loragw_gps.c
++++ b/libloragw/src/loragw_gps.c
+@@ -105,7 +105,7 @@ static char nibble_to_hexchar(uint8_t a);
+ 
+ static bool validate_nmea_checksum(const char *serial_buff, int buff_size);
+ 
+-static bool match_label(const char *s, char *label, int size, char wildcard);
++static bool match_label(const char *s, int s_size, const char *label, int size, char wildcard);
+ 
+ static int str_chop(char *s, int buff_size, char separator, int *idx_ary, int max_idx);
+ 
+@@ -200,13 +200,18 @@ static bool validate_nmea_checksum(const char *serial_buff, int buff_size) {
+ /* ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ */
+ 
+ /*
+-Return true if the "label" string (can contain wildcard characters) matches
+-the begining of the "s" string
++Return true if the first "size" characters of "label" (can contain wildcard
++characters) match the beginning of the "s" buffer, which holds "s_size" bytes.
++"s" is usually a slice of the serial buffer that is not NUL-terminated, so it is
++never read past s_size. A wildcard matches any character, but not the end of
++either string.
+ */
+-static bool match_label(const char *s, char *label, int size, char wildcard) {
++static bool match_label(const char *s, int s_size, const char *label, int size, char wildcard) {
+     int i;
+ 
++    if (s_size < size) return false;
+     for (i=0; i < size; i++) {
++        if ((s[i] == '\0') || (label[i] == '\0')) return false;
+         if (label[i] == wildcard) continue;
+         if (label[i] != s[i]) return false;
+     }
+@@ -595,7 +600,7 @@ enum gps_msg lgw_parse_nmea(const char *serial_buff, int buff_size) {
+     } else if (!validate_nmea_checksum(serial_buff, buff_size)) {
+         DEBUG_MSG("Warning: invalid NMEA sentence (bad checksum)\n");
+         return INVALID;
+-    } else if (match_label(serial_buff, "$G?RMC", 6, '?')) {
++    } else if (match_label(serial_buff, buff_size, "$G?RMC", 6, '?')) {
+         /*
+         NMEA sentence format: $xxRMC,time,status,lat,NS,long,EW,spd,cog,date,mv,mvEW,posMode*cs<CR><LF>
+         Valid fix: $GPRMC,083559.34,A,4717.11437,N,00833.91522,E,0.004,77.52,091202,,,A*00
+@@ -637,7 +642,7 @@ enum gps_msg lgw_parse_nmea(const char *serial_buff, int buff_size) {
+             DEBUG_MSG("Note: Valid RMC sentence, mode %c, no date\n", gps_mod);
+         }
+         return NMEA_RMC;
+-    } else if (match_label(serial_buff, "$G?GGA", 6, '?')) {
++    } else if (match_label(serial_buff, buff_size, "$G?GGA", 6, '?')) {
+         /*
+         NMEA sentence format: $xxGGA,time,lat,NS,long,EW,quality,numSV,HDOP,alt,M,sep,M,diffAge,diffStation*cs<CR><LF>
+         Valid fix: $GPGGA,092725.00,4717.11399,N,00833.91590,E,1,08,1.01,499.6,M,48.0,M,,*5B
+diff --git a/libloragw/src/loragw_hal.c b/libloragw/src/loragw_hal.c
+index 66c9d8f..03936bb 100644
+--- a/libloragw/src/loragw_hal.c
++++ b/libloragw/src/loragw_hal.c
+@@ -1843,7 +1843,10 @@ uint32_t lgw_time_on_air(const struct lgw_pkt_tx_s *packet) {
+ 
+     if (packet->modulation == MOD_LORA) {
+         toa_us = lora_packet_time_on_air(packet->bandwidth, packet->datarate, packet->coderate, packet->preamble, packet->no_header, packet->no_crc, packet->size, NULL, NULL, NULL);
+-        toa_ms = (uint32_t)( (double)toa_us / 1000.0 + 0.5 );
++        /* Callers use this as an upper bound (LBT maximum transmit time, JIT
++           queue collision window), so round up: rounding to nearest could
++           report up to 0.5 ms less than the packet really lasts */
++        toa_ms = (toa_us / 1000) + (((toa_us % 1000) != 0) ? 1 : 0);
+         DEBUG_PRINTF("INFO: LoRa packet ToA: %u ms\n", toa_ms);
+     } else if (packet->modulation == MOD_FSK) {
+         /* PREAMBLE + SYNC_WORD + PKT_LEN + PKT_PAYLOAD + CRC
+diff --git a/packet_forwarder/src/lora_pkt_fwd.c b/packet_forwarder/src/lora_pkt_fwd.c
+index 5215396..7a58273 100644
+--- a/packet_forwarder/src/lora_pkt_fwd.c
++++ b/packet_forwarder/src/lora_pkt_fwd.c
+@@ -1265,7 +1265,7 @@ static int parse_gateway_configuration(const char * conf_file) {
+     val = json_object_get_value(conf_obj, "beacon_power");
+     if (val != NULL) {
+         beacon_power = (int8_t)json_value_get_number(val);
+-        MSG("INFO: Beaconing TX power is set to %ddBm\n", beacon_power);
++        MSG("INFO: Beaconing TX power is set to %ddBm (EIRP)\n", beacon_power);
+     }
+ 
+     /* Beacon information descriptor (optional) */
+@@ -2697,7 +2697,9 @@ void thread_down(void) {
+     /* beacon packet parameters */
+     beacon_pkt.tx_mode = ON_GPS; /* send on PPS pulse */
+     beacon_pkt.rf_chain = 0; /* antenna A */
+-    beacon_pkt.rf_power = beacon_power;
++    /* beacon_power is a radiated power (EIRP), like the "powe" field of
++       downlinks: the radio is set to the conducted power that produces it */
++    beacon_pkt.rf_power = (int8_t)(beacon_power - antenna_gain);
+     beacon_pkt.modulation = MOD_LORA;
+     switch (beacon_bw_hz) {
+         case 125000:
+@@ -2786,6 +2788,39 @@ void thread_down(void) {
+     beacon_pkt.payload[beacon_pyld_idx++] = 0xFF &  field_crc2;
+     beacon_pkt.payload[beacon_pyld_idx++] = 0xFF & (field_crc2 >> 8);
+ 
++    /* Report the beacon power, and what the TX gain table will make of it.
++       The conducted power goes to the HAL unchanged, and the HAL (sx1302_send)
++       uses the last table entry at or below it, or entry 0 if there is none.
++       Below the whole table, entry 0 is louder than requested: the beacon is
++       then radiated above the configured EIRP, as downlinks are in that case,
++       so the operator must be told plainly. */
++    if (beacon_period != 0) {
++        MSG("INFO: [down] beacon power: %d dBm EIRP - %d dBi antenna gain = %d dBm conducted\n", beacon_power, antenna_gain, beacon_pkt.rf_power);
++        if (txlut[0].size > 0) {
++            int lut_idx;
++            int8_t used_power, lowest_power;
++
++            for (lut_idx = (int)txlut[0].size - 1; lut_idx > 0; lut_idx--) {
++                if (txlut[0].lut[lut_idx].rf_power <= beacon_pkt.rf_power) {
++                    break;
++                }
++            }
++            used_power = txlut[0].lut[lut_idx].rf_power;
++            if (used_power > beacon_pkt.rf_power) {
++                lowest_power = txlut[0].lut[0].rf_power;
++                for (lut_idx = 1; lut_idx < (int)txlut[0].size; lut_idx++) {
++                    if (txlut[0].lut[lut_idx].rf_power < lowest_power) {
++                        lowest_power = txlut[0].lut[lut_idx].rf_power;
++                    }
++                }
++                MSG("WARNING: [down] beacon conducted power %d dBm is below the TX gain table (lowest entry %d dBm); the HAL will use table entry 0 (%d dBm conducted), i.e. %d dBm EIRP, %d dB above the configured beacon_power of %d dBm. Fix beacon_power, antenna_gain or the TX gain table.\n",
++                    beacon_pkt.rf_power, lowest_power, used_power, used_power + antenna_gain, used_power + antenna_gain - beacon_power, beacon_power);
++            } else if (used_power != beacon_pkt.rf_power) {
++                MSG("INFO: [down] beacon conducted power not in TX gain table, %d dBm (%d dBm EIRP) will be used\n", used_power, used_power + antenna_gain);
++            }
++        }
++    }
++
+     /* JIT queue initialization */
+     jit_queue_init(&jit_queue[0]);
+     jit_queue_init(&jit_queue[1]);
