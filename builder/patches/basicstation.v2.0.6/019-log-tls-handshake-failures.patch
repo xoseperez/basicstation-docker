@@ -1,0 +1,20 @@
+Subject: Log why a TLS handshake failed
+
+Basic Station logs a failed handshake only when the server's certificate does not verify.
+Every other failure, a server that refuses the gateway's client certificate among them,
+ends the attempt silently, and the log shows only the reconnect back-off. The other error
+paths of the connection already log mbedTLS's error text; this one now does too.
+
+diff --git a/src/net.c b/src/net.c
+index c0691a0..4fdb119 100644
+--- a/src/net.c
++++ b/src/net.c
+@@ -712,6 +712,8 @@ static void ws_handshaking (aio_t* aio) {
+ 	    u4_t flags = mbedtls_ssl_get_verify_result(conn->tlsctx);
+ 	    mbedtls_x509_crt_verify_info(errmsg, sizeof(errmsg), "", flags);
+ 	    LOG(MOD_AIO|INFO, "TLS server certificate verification failed: %.*s", sizeof(errmsg), errmsg)
++	} else {
++	    log_mbedError(MOD_AIO|ERROR, err, "[%d] TLS handshake failed", conn->netctx.fd);
+ 	}
+ 
+         ws_shutdown(conn);

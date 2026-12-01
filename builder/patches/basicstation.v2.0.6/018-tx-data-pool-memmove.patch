@@ -1,0 +1,20 @@
+Subject: Close the gap in the TX data pool with memmove
+
+txq_freeData moves the data of the jobs behind a freed one down over it. Source and destination
+overlap whenever the freed frame is shorter than the data behind it, and memcpy is undefined for
+overlapping ranges: depending on how the C library copies, the pending downlinks behind the gap
+can be corrupted. AddressSanitizer stops the self-tests on it.
+
+diff --git a/src/xq.c b/src/xq.c
+index a08a5ee..6f1bf39 100644
+--- a/src/xq.c
++++ b/src/xq.c
+@@ -165,7 +165,7 @@ void txq_freeData (txq_t* txq, txjob_t* j) {
+     }
+     txoff_t freeEnd = freeOff + freeLen;
+     if( freeEnd < txq->txdataInUse )
+-        memcpy(&txq->txdata[freeOff], &txq->txdata[freeEnd], txq->txdataInUse - freeEnd);
++        memmove(&txq->txdata[freeOff], &txq->txdata[freeEnd], txq->txdataInUse - freeEnd);
+     txq->txdataInUse -= freeLen;
+     j->off = TXOFF_NIL;
+     j->len = 0;

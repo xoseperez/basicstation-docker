@@ -1,0 +1,27 @@
+Subject: Stop xputs reading past the characters it was asked to copy
+
+xputs(b, s, n) with n > 0 copies at most n characters, but its loop tested
+*s before n, so after copying the last character it read s[n] as well.
+makeFilepath appends a path one character at a time from a single char
+variable, so every file path station builds read one byte past that
+variable on the stack. The byte only decided whether to stop, so the paths
+came out right, but AddressSanitizer stops station on it at start-up, before
+anything else runs. The count is now tested first.
+
+diff --git a/src/uj.c b/src/uj.c
+index 12949f7..a6c4445 100644
+--- a/src/uj.c
++++ b/src/uj.c
+@@ -665,9 +665,10 @@ static void addHex2 (ujbuf_t* b, int v) {
+ }
+ 
+ // Add string - n<=0 add string until \0
+-//            - n>0  at most n chars
++//            - n>0  at most n chars, and s[n] is never read: callers may pass
++//                   characters with no \0 after them, such as a single char
+ void xputs (ujbuf_t* b, const char* s, int n) {
+-    while( *s && n != 0 ) {
++    while( n != 0 && *s ) {
+         if( b->pos >= b->bufsize )
+             break;
+         b->buf[b->pos++] = *s++;

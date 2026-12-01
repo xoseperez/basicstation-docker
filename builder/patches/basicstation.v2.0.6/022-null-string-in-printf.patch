@@ -1,0 +1,56 @@
+Subject: Print "(null)" for a NULL string argument, as glibc does
+
+Basic Station's own printf hands each %s to the C library's snprintf. glibc prints "(null)" for
+a NULL pointer; ESP-IDF's newlib dereferences it and the chip resets. One path gets there from
+the server: when a burst of downlinks fills the TX job pool, the dnmsg handler drops the message
+without reading the rest of the object, closing the object then fails, and the parse error names
+the current field, which is still NULL because no field was read. On Linux that logs a parse
+error and the station carries on; on ESP-IDF it was a LoadProhibited panic.
+
+A self-test case pins the behaviour for every C library.
+
+diff --git a/src/selftest_xprintf.c b/src/selftest_xprintf.c
+index b935f1b..c4889a7 100644
+--- a/src/selftest_xprintf.c
++++ b/src/selftest_xprintf.c
+@@ -104,6 +104,14 @@ void selftest_xprintf () {
+     xprintf(&B, "%*s"    ,10,"01234");           TSTR("     01234");
+     xprintf(&B, "%.*s"   , 5,"0123456789");      TSTR("01234");
+     xprintf(&B, "%-*.*s" ,10,5,"0123456789");    TSTR("01234     ");
++    // A NULL string prints as "(null)" on every C library, in each of the
++    // three ways %s takes its width and precision. newlib would dereference
++    // it, and glibc prints nothing at all once the precision is below 6.
++    const char* nullstr = NULL;
++    xprintf(&B, "%s"     ,nullstr);              TSTR("(null)");
++    xprintf(&B, "%*s"    ,7,nullstr);            TSTR(" (null)");
++    xprintf(&B, "%.*s"   ,3,nullstr);            TSTR("(nu");
++    xprintf(&B, "%-*.*s" ,8,3,nullstr);          TSTR("(nu     ");
+ 
+     char bufsmall[10];
+     ujbuf_t B2 = dbuf_ini(bufsmall);
+diff --git a/src/uj.c b/src/uj.c
+index a6c4445..d6459b7 100644
+--- a/src/uj.c
++++ b/src/uj.c
+@@ -1236,16 +1236,18 @@ int vxprintf(ujbuf_t* b, const char* fmt, va_list args) {
+                     break;
+                 }
+                 case 's': {
++                    // newlib crashes on a NULL string where glibc prints "(null)"
+                     if( stars == 3 ) {
+                         const char* p = va_arg(args, const char*);
+-                        n = snprintf(pb, bl, fmt2, width, frac, p);
++                        n = snprintf(pb, bl, fmt2, width, frac, p ? p : "(null)");
+                     }
+                     else if( stars ) {
+                         const char* p = va_arg(args, const char*);
+-                        n = snprintf(pb, bl, fmt2, stars==2 ? width : frac, p);
++                        n = snprintf(pb, bl, fmt2, stars==2 ? width : frac, p ? p : "(null)");
+                     }
+                     else {
+-                        n = snprintf(pb, bl, fmt2, va_arg(args, const char*));
++                        const char* p = va_arg(args, const char*);
++                        n = snprintf(pb, bl, fmt2, p ? p : "(null)");
+                     }
+                     break;
+                 }

@@ -1,0 +1,32 @@
+Subject: Check %p in the self-tests against the C library's own output
+
+Station's printf hands %p to the C library, and C libraries spell a NULL
+pointer differently: glibc prints "(nil)", musl prints "0". The self-test
+expected glibc's spelling, so the self-tests failed on every musl build.
+It now compares with what the C library itself prints for a NULL pointer.
+
+diff --git a/src/selftest_xprintf.c b/src/selftest_xprintf.c
+index 7747875..b935f1b 100644
+--- a/src/selftest_xprintf.c
++++ b/src/selftest_xprintf.c
+@@ -26,6 +26,7 @@
+  * ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+  */
+ 
++#include <stdio.h>
+ #include "selftests.h"
+ #include "uj.h"
+ 
+@@ -48,7 +49,11 @@ void selftest_xprintf () {
+     xprintf(&B, "%-7.1f", 123.456);       TSTR("123.5  ");
+     xprintf(&B, "%c%c%c", 'a','b','c');   TSTR("abc");
+     xprintf(&B, "%10.3s", "abcdef");      TSTR("       abc");
+-    xprintf(&B, "%p", NULL);              TSTR("(nil)");
++    // %p goes to the C library, which spells a NULL pointer its own way:
++    // "(nil)" with glibc, "0" with musl.
++    char nilp[32];
++    snprintf(nilp, sizeof(nilp), "%p", (void*)NULL);
++    xprintf(&B, "%p", NULL);              TSTR(nilp);
+ 
+ 
+     xprintf(&B, "%M"    ,0x1A2B3C4DA1B2C3D4);            TSTR("3C:4D:A1:B2:C3:D4");

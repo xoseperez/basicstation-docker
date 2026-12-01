@@ -1,0 +1,32 @@
+Subject: Mark a Class A downlink that moved to RX2
+
+Basic Station clears a job's RX2 frequency when it moves the job from RX1 to RX2, and a
+server that picks the window itself, as The Things Network does, sends a dnmsg with RX1 only,
+so its RX2 frequency is zero from the start. The radio layer then cannot tell which window a
+Class A downlink is in, and counted every RX1 downlink from such a server as RX2. A flag set
+where the job moves to RX2 says it.
+
+diff --git a/src/s2e.c b/src/s2e.c
+index 22a68a3..5c17e6d 100644
+--- a/src/s2e.c
++++ b/src/s2e.c
+@@ -465,6 +465,7 @@ static int altTxTime (s2ctx_t* s2ctx, txjob_t* txjob, ustime_t earliest) {
+     txjob->txtime  += rt_seconds(1);
+     txjob->xtime   += rt_seconds(1);
+     txjob->rx2freq  = 0;  // invalidate RX2
++    txjob->txflags |= TXFLAG_RX2;
+     updateAirtimeTxpow(s2ctx, txjob);
+     if( txjob->txtime < earliest ) {
+         LOG(MOD_S2E|VERBOSE, "%J - too late for RX2 by %~T", txjob, earliest - txjob->txtime);
+diff --git a/src/s2e.h b/src/s2e.h
+index de4cc0d..9125f68 100644
+--- a/src/s2e.h
++++ b/src/s2e.h
+@@ -67,6 +67,7 @@ enum {
+     TXFLAG_PING      = 0x08,
+     TXFLAG_CLSC      = 0x10,
+     TXFLAG_BCN       = 0x20,  
++    TXFLAG_RX2       = 0x40,  // class A job moved to its RX2 window
+ };
+ 
+ 
