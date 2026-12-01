@@ -27,6 +27,13 @@ fi
 # sets the line, holds it for 100 ms (-p) and exits (-t0); without -t0,
 # libgpiod 2's gpioset keeps running to hold the line. The line is released
 # on exit, as it always was, so its later level is up to the kernel's driver.
+#
+# The holds add up: about 300 ms per reset line, plus 100 ms for the power
+# enable line. Station waits RADIO_INIT_WAIT for this script and kills it when
+# the time is up, and then the radio doesn't start. Its default is 200 ms,
+# about 420 ms in practice because its wait loop sleeps twice the step it
+# counts, which a power enable line plus one reset line can already pass. The
+# station.conf templates for the SPI designs set it to 5 s.
 RESET_GPIOSET="gpioset -c ${RESET_GPIO_CHIP} -p 100ms -t0"
 ENABLE_GPIOSET="gpioset -c ${ENABLE_GPIO_CHIP} -p 100ms -t0"
 

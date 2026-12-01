@@ -440,6 +440,17 @@ run_in "" "" "" -e MODEL=RAK5146 -e TC_KEY=x -e GPIO_CHIP=chipG -e RESET_GPIO=6,
 same "${OUTPUT}" "$( printf -- '-c chipG -p 100ms -t0 %s\n' 20=0 6=0 6=1 6=0 17=0 17=1 17=0 )" \
     "gpioset calls of the reset script"
 
+section "station waits for the reset script"
+# The sequence above holds its lines for 700 ms. Station's default wait for
+# the reset script (200 ms, about 420 ms in practice) would kill it and the
+# radio would not start, so every SPI design's station.conf must raise it.
+for SPI_MODEL in RAK2247 RAK5146; do
+    D=${WORK}/radio-init-${SPI_MODEL}
+    run_in /app/config "${D}" "" --mac-address "${MAC_A}" -e MODEL=${SPI_MODEL} -e TC_KEY=x -- start --render
+    [[ ${STATUS} -eq 0 ]] || fail_output "start --render for ${SPI_MODEL} exited ${STATUS}"
+    same "$( jq_file "${D}/station.conf" .station_conf.RADIO_INIT_WAIT )" "5s" "RADIO_INIT_WAIT for ${SPI_MODEL}"
+done
+
 section "GPIO access selection"
 # A stub uname reports an old or a current kernel. libgpiod 2 needs Linux 5.10
 # or newer; below it the scripts use sysfs, or stop when USE_LIBGPIOD=1 forces
