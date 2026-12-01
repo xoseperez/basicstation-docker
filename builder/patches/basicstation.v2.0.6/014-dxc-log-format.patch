@@ -1,0 +1,24 @@
+Subject: Print dxc with a 64-bit format
+
+The "trigger count not ticking or weird value" error printed the 64-bit
+dxc with %d. Station's formatter only reads 64 bits with the l flag and
+otherwise reads an int. So the value is wrong on every target once
+|dxc| reaches 2^31, and that is exactly the case this line reports
+after a radio restart: the xtime session sits in bits 48 and up, so a
+session change moves dxc by a multiple of 2^48. A restart from session
+154 to 16 logged dxc=-2100316 for a real difference of about -3.9e16.
+On 32-bit targets the argument list is misread as well.
+
+diff --git a/src/timesync.c b/src/timesync.c
+index 3a11545..96a6202 100644
+--- a/src/timesync.c
++++ b/src/timesync.c
+@@ -244,7 +244,7 @@ ustime_t ts_updateTimesync (u1_t txunit, int quality, const timesync_t* curr) {
+     ustime_t dus = curr->ustime - last->ustime;
+     sL_t dxc = curr->xtime - last->xtime;
+     if( dxc <= 0 ) {
+-        LOG(MOD_SYN|ERROR, "SX130X#%d trigger count not ticking or weird value: 0x%lX .. 0x%lX (dxc=%d)",
++        LOG(MOD_SYN|ERROR, "SX130X#%d trigger count not ticking or weird value: 0x%lX .. 0x%lX (dxc=%ld)",
+             txunit, last->xtime, curr->xtime, dxc);
+         return TIMESYNC_RADIO_INTV;
+     }

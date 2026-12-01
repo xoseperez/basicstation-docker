@@ -1,0 +1,20 @@
+Subject: Name PID and slave index the right way round when killing a slave
+
+The "Trying kill" line printed the slave index as pid and the PID as
+idx. Every other "Slave pid=... idx=..." line passes them in that
+order, so a log reader matching PIDs across lines was misled exactly
+when a slave had to be killed.
+
+diff --git a/src-linux/ral_master.c b/src-linux/ral_master.c
+index 3c08121..397b4d8 100644
+--- a/src-linux/ral_master.c
++++ b/src-linux/ral_master.c
+@@ -390,7 +390,7 @@ static void restart_slave (tmr_t* tmr) {
+     slave->up = slave->dn = NULL;
+ 
+     if( is_slave_alive(slave) ) {
+-        LOG(MOD_RAL|INFO, "Slave pid=%d idx=%d: Trying kill (cnt=%d)", slaveIdx, pid, slave->killCnt);
++        LOG(MOD_RAL|INFO, "Slave pid=%d idx=%d: Trying kill (cnt=%d)", pid, slaveIdx, slave->killCnt);
+         int err = kill(pid, slave->killCnt <= 2 ? SIGTERM : SIGKILL);
+         if( err == -1 && errno != ESRCH )
+             LOG(MOD_RAL|ERROR, "kill failed: %s", strerror(errno));

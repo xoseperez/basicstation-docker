@@ -1,0 +1,259 @@
+Subject: Build station's TLS and CUPS code against mbedTLS 3.6
+
+Station only built against mbedTLS 2.x, whose 2.28 line no longer gets
+releases. The same sources now build against 2.28 and 3.6, through public
+mbedTLS APIs only. The 2.x code paths are unchanged.
+
+- Headers: mbedtls/net.h and mbedtls/certs.h are gone in 3.x. net_sockets.h
+  is in 2.28 too, and certs.h was never used.
+- Key parsing takes an RNG from 3.0: station's own when built with
+  CFG_sysrandom, otherwise the CTR-DRBG.
+- Key length: a key read from a file was always passed with the 0 that
+  readFile appends. PEM needs it, but DER must be passed at its exact
+  length: with a byte after them, mbedTLS 3.6 refuses DER keys in PKCS#1
+  RSA, PKCS#8 RSA and PKCS#8 EC form, and keys provisioned over CUPS are
+  DER. A key is now PEM when its file holds a PEM header, and DER
+  otherwise.
+- CUPS signature check: 3.x makes the members of an EC key private, so the
+  signing key goes in through mbedtls_ecp_point_read_binary and
+  mbedtls_ecp_set_public_key. That function doesn't check that the point is
+  on the curve, so mbedtls_ecp_check_pubkey still runs first, as on 2.x, and
+  an invalid signing key is still refused. 3.0 to 3.5 can't set a public key
+  this way, and the build stops with an error for them.
+- The "NOT verified" log line now carries mbedTLS's reason, on both
+  versions, so a signing key off the curve can be told from a signature
+  that doesn't match. The VERIFIED and "No key could verify signature"
+  lines are unchanged.
+- PSA crypto: with TLS 1.3, which 3.6 enables by default, or with crypto
+  routed through PSA, mbedTLS calls the PSA API, and every call fails until
+  psa_crypto_init has run. It now runs once, before the first TLS setup,
+  key parse or CUPS update hash, and station stops if it fails. Builds with
+  neither option reference no PSA symbol.
+
+diff --git a/src/cups.c b/src/cups.c
+index b655826..2700821 100644
+--- a/src/cups.c
++++ b/src/cups.c
+@@ -33,10 +33,18 @@
+ #include "cups.h"
+ #include "tc.h"
+ 
++#include "mbedtls/version.h"
+ #include "mbedtls/ecdsa.h"
+ #include "mbedtls/error.h"
+ #include "mbedtls/sha512.h"
+ #include "mbedtls/bignum.h"
++#include "tls.h"
++
++#if MBEDTLS_VERSION_NUMBER >= 0x03000000 && MBEDTLS_VERSION_NUMBER < 0x03060000
++// From 3.0 the members of an EC key are private, and 3.6 is the first release
++// that can set a public key through the public API.
++#error "The CUPS signature check needs mbedTLS 2.28 or 3.6 and later"
++#endif
+ 
+ 
+ #define FAIL_CNT_THRES 6
+@@ -67,11 +75,37 @@ static int cups_verifySig (cups_sig_t* sig) {
+         if ( key.bufsize != 64 )
+             continue;
+ 
+-        mbedtls_ecp_keypair k;
+-        mbedtls_ecp_keypair_init(&k);
+         mbedtls_ecdsa_context ecdsa;
+         mbedtls_ecdsa_init(&ecdsa);
+         int ret;
++#if MBEDTLS_VERSION_NUMBER >= 0x03060000
++        // The key is the point's X and Y. mbedTLS 3 keeps the key's members
++        // private, so the point goes in through the public API instead.
++        // mbedtls_ecp_set_public_key doesn't check that the point is on the
++        // curve, and a key that isn't must not verify anything, so check it
++        // first, as the 2.x path below does.
++        mbedtls_ecp_group grp;
++        mbedtls_ecp_point Q;
++        mbedtls_ecp_group_init(&grp);
++        mbedtls_ecp_point_init(&Q);
++        u1_t point[65];
++        point[0] = 0x04;    // uncompressed: X, then Y
++        memcpy(point+1, key.buf, 64);
++        if ((ret = mbedtls_ecp_group_load        (&grp, MBEDTLS_ECP_DP_SECP256R1)        ) ||
++            (ret = mbedtls_ecp_point_read_binary (&grp, &Q, point, sizeof(point))       ) ||
++            (ret = mbedtls_ecp_check_pubkey      (&grp, &Q)                             ) ||
++            (ret = mbedtls_ecp_set_public_key    (MBEDTLS_ECP_DP_SECP256R1, &ecdsa, &Q) ) ||
++            (ret = mbedtls_ecdsa_read_signature  (&ecdsa, sig->hash, sizeof(sig->hash), sig->signature, sig->len ))
++         ) {
++            verified = 0;
++        } else {
++            verified = 1;
++        }
++        mbedtls_ecp_point_free(&Q);
++        mbedtls_ecp_group_free(&grp);
++#else
++        mbedtls_ecp_keypair k;
++        mbedtls_ecp_keypair_init(&k);
+         if ((ret = mbedtls_ecp_group_load        (&k.grp, MBEDTLS_ECP_DP_SECP256R1) ) ||
+             (ret = mbedtls_mpi_read_binary       (&k.Q.X, (u1_t*)key.buf, 32)       ) ||
+             (ret = mbedtls_mpi_read_binary       (&k.Q.Y, (u1_t*)key.buf+32, 32)    ) ||
+@@ -85,9 +119,18 @@ static int cups_verifySig (cups_sig_t* sig) {
+             verified = 1;
+         }
+         mbedtls_ecp_keypair_free(&k);
++#endif
+         mbedtls_ecdsa_free(&ecdsa);
+ 
+-        LOG(MOD_CUP|INFO, "ECDSA key#%d -> %s", keyid, verified? "VERIFIED" : "NOT verified");
++        if( verified ) {
++            LOG(MOD_CUP|INFO, "ECDSA key#%d -> VERIFIED", keyid);
++        } else {
++            // mbedTLS's reason tells a key that isn't on the curve apart from
++            // a signature that doesn't match
++            char reason[100];
++            mbedtls_strerror(ret, reason, sizeof(reason));
++            LOG(MOD_CUP|INFO, "ECDSA key#%d -> NOT verified (%s)", keyid, reason);
++        }
+     }
+     sys_sigKey(-1); // Release memory
+     if (!verified) {
+@@ -371,6 +414,10 @@ static void cups_update_info (conn_t* _conn, int ev) {
+             } else if( cstate == CUPS_FEED_SIGNATURE ) {
+                 cups->uflags |= UPDATE_FLAG(SIGNATURE);
+                 cups->sig->len = cups->segm_len - SIGCRC_LEN;
++                // The update's hash starts here, and its signature is checked
++                // once the update is in. Over plain HTTP no TLS setup has run
++                // before them, so set up PSA crypto here if mbedTLS uses it.
++                tls_ensurePsa();
+                 mbedtls_sha512_init(&cups->sig->sha);
+                 mbedtls_sha512_starts(&cups->sig->sha, 0);
+             }
+diff --git a/src/tls.c b/src/tls.c
+index 8aa4ede..354a5b3 100644
+--- a/src/tls.c
++++ b/src/tls.c
+@@ -26,9 +26,10 @@
+  * ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+  */
+ 
++// First, so the checks below see this mbedTLS build's configuration
++#include "mbedtls/version.h"
+ #include "mbedtls/net_sockets.h"
+ #include "mbedtls/ssl.h"
+-#include "mbedtls/certs.h"
+ #include "mbedtls/entropy.h"
+ #include "mbedtls/ctr_drbg.h"
+ #include "mbedtls/error.h"
+@@ -49,6 +50,28 @@ struct tlsconf {
+ 
+ u1_t tls_dbgLevel;
+ 
++#if defined(MBEDTLS_USE_PSA_CRYPTO) || defined(MBEDTLS_SSL_PROTO_TLS1_3)
++#include "psa/crypto.h"
++
++// With TLS 1.3, or with crypto routed through PSA, mbedTLS calls the PSA
++// crypto API, which fails every call until psa_crypto_init has run. Run it
++// once, before the first operation that may need it.
++void tls_ensurePsa (void) {
++    static int done;
++    if( done )
++        return;
++    psa_status_t st = psa_crypto_init();
++    if( st != PSA_SUCCESS )
++        rt_fatal("PSA crypto initialisation failed: %d", (int)st);
++    LOG(MOD_AIO|DEBUG, "PSA crypto initialised");
++    done = 1;
++}
++#else
++// Without TLS 1.3 and PSA-routed crypto there is nothing to set up, and
++// station references no PSA symbol, so none gets linked in for it.
++void tls_ensurePsa (void) {}
++#endif
++
+ #if defined(CFG_sysrandom)
+ int tls_random (void * arg, unsigned char * buf, size_t len) {
+     return sys_random(buf, (int)len);
+@@ -62,6 +85,7 @@ typedef struct {
+ static drbg_t* DBRG;
+ 
+ static mbedtls_ctr_drbg_context* assertDBRG () {
++    tls_ensurePsa();
+     if( DBRG != NULL )
+         return &DBRG->ctr_drbg;
+     DBRG = rt_malloc(drbg_t);
+@@ -109,6 +133,8 @@ void log_mbedError (u1_t mod_level, int ret, const char* fmt, ...) {
+ 
+ 
+ tlsconf_t* tls_makeConf (mbedtls_x509_crt* trust, mbedtls_x509_crt* mycert, mbedtls_pk_context* mykey) {
++    // Before any TLS setup, and also for builds whose RNG isn't the CTR-DRBG
++    tls_ensurePsa();
+     tlsconf_t* conf = rt_malloc(tlsconf_t);
+     mbedtls_ssl_config_init(&conf->sslconfig);
+     conf->trust  = NULL;
+@@ -208,7 +234,21 @@ errexit:
+ }
+ 
+ 
++// Whether a key file holds a PEM header anywhere in its len bytes. A bounded
++// search: DER is binary, and a string search could stop early at a 0 byte or
++// run past the end.
++static int has_pem_marker (const u1_t* buf, int len) {
++    static const char marker[] = "-----BEGIN";
++    int mlen = sizeof(marker) - 1;
++    for( int i=0; i + mlen <= len; i++ ) {
++        if( buf[i] == '-' && memcmp(buf+i, marker, mlen) == 0 )
++            return 1;
++    }
++    return 0;
++}
++
+ int tls_setMyCert (tlsconf_t* conf, const char* cert, int certlen, const char* key, int keylen, const char* pwd) {
++    tls_ensurePsa();
+     mbedtls_pk_context* mykey;
+     if( conf->mykey ) {
+         mbedtls_pk_free(conf->mykey);
+@@ -228,9 +268,26 @@ int tls_setMyCert (tlsconf_t* conf, const char* cert, int certlen, const char* k
+             goto errexit;
+         }
+         keyb = (u1_t*)dbuf.buf;
+-        keyl = dbuf.bufsize+1;
++        // mbedTLS reads a key as PEM only if the length counts a terminating
++        // 0, which readFile appends. A DER key must be passed at its exact
++        // length: mbedTLS 3.6 refuses RSA keys, and EC keys in PKCS#8 form,
++        // with a byte after them. A file is PEM if it holds a PEM header
++        // anywhere, so leading whitespace or a byte order mark doesn't make
++        // it look DER.
++        keyl = has_pem_marker(keyb, dbuf.bufsize) ? dbuf.bufsize+1 : dbuf.bufsize;
+     }
+-    if( (ret = mbedtls_pk_parse_key(mykey, keyb, keyl, (const u1_t*)pwd, pwd?strlen(pwd):0)) != 0 ) {
++#if MBEDTLS_VERSION_NUMBER >= 0x03000000
++    // From mbedTLS 3.0 key parsing takes an RNG: deriving an EC public key
++    // that the key data doesn't carry needs one.
++#if defined(CFG_sysrandom)
++    ret = mbedtls_pk_parse_key(mykey, keyb, keyl, (const u1_t*)pwd, pwd?strlen(pwd):0, tls_random, NULL);
++#else
++    ret = mbedtls_pk_parse_key(mykey, keyb, keyl, (const u1_t*)pwd, pwd?strlen(pwd):0, mbedtls_ctr_drbg_random, assertDBRG());
++#endif
++#else
++    ret = mbedtls_pk_parse_key(mykey, keyb, keyl, (const u1_t*)pwd, pwd?strlen(pwd):0);
++#endif
++    if( ret != 0 ) {
+         log_mbedError(ERROR, ret, "Parsing key");
+         goto errexit;
+     }
+diff --git a/src/tls.h b/src/tls.h
+index 5244551..afb799a 100644
+--- a/src/tls.h
++++ b/src/tls.h
+@@ -30,13 +30,14 @@
+ #define _tls_h_
+ 
+ #include "mbedtls/ssl.h"
+-#include "mbedtls/net.h"
++#include "mbedtls/net_sockets.h"
+ 
+ typedef struct tlsconf tlsconf_t;
+ typedef struct mbedtls_ssl_context* tlsctx_p;
+ 
+ extern u1_t tls_dbgLevel;
+ void log_mbedError (u1_t mod_level, int ret, const char* fmt, ...);
++void tls_ensurePsa (void);
+ 
+ tlsconf_t* tls_makeConf      ();
+ void       tls_freeConf      (tlsconf_t* conf);

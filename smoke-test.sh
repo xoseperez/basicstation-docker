@@ -15,7 +15,8 @@
 # - autoprovisioning, against a mock of The Things Stack API, registers the EUI
 #   station uses, stores the key it gets, and reports every failure;
 # - certificate chains survive, the default trust is the system CA bundle, and
-#   station reads it;
+#   station reads it with the expected mbedTLS; station loads a client key as
+#   PEM and as DER, and refuses a broken one;
 # - static configurations, whitelists, deprecated aliases, the runtime commands,
 #   the version banner and base image, every built binary loading, and the
 #   NET mode link.
@@ -237,6 +238,13 @@ mkdir -p "${M}"
         -extfile inter.ext -out inter.pem 2> /dev/null
     cat inter.pem root.pem > chain.pem
     openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out client.key 2> /dev/null
+    # A certificate for that key, and the key in DER, the encoding CUPS
+    # delivers keys in: SEC1 (121 bytes) and PKCS#8 (138 bytes, its length in
+    # the one-byte long form, 30 81 87)
+    openssl req -new -key client.key -subj /CN=smoke-client -out client.csr 2> /dev/null
+    openssl x509 -req -in client.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -out client.pem 2> /dev/null
+    openssl pkey -in client.key -outform DER -out client.sec1.der 2> /dev/null
+    openssl pkcs8 -topk8 -nocrypt -in client.key -outform DER -out client.p8.der 2> /dev/null
 ) || fail "could not create the test certificates"
 CHAIN=$( < "${M}/chain.pem" )
 CLIENT_KEY=$( < "${M}/client.key" )
@@ -761,6 +769,39 @@ run_station "" "" "Connecting to INFOS" "${STAND_IN[@]}" -e MODEL=RAK5146 -e TC_
 stop_station
 expect "${OUTPUT}" "station log" "./tc.trust:" "Connecting to INFOS: wss://tts-mock:8887"
 reject "${OUTPUT}" "station log" "Parsing trusted certificate" "X509 -"
+# Station names the mbedTLS it was built with when it starts. The build uses
+# the release upstream's deps/mbedtls/prep.sh pins, so any other version here
+# means it picked up a different mbedTLS.
+expect "${OUTPUT}" "station log" "mbedTLS Ver : 2.28.0"
+
+section "station loads a client key and certificate"
+# A static folder with a trust, a client certificate and its key. Station sets
+# up TLS (the trust, then the key and the certificate) before it logs
+# "Connecting to INFOS", so that line shows mbedTLS accepted the key. This is
+# local setup only: nothing answers at the address, so there is no handshake
+# and no client authentication. The key is tried as PEM, and as DER in SEC1
+# and PKCS#8 form. A truncated key must be refused, which shows the check can
+# tell an accepted key from a refused one.
+CLIENT=${WORK}/static-client
+mkdir -p "${CLIENT}/app/config"
+jq '.station_conf.routerid = "AABBCCDDEEFF0011" | .SX1302_conf.device = "spi:/dev/spidev0.0"' \
+    "${HERE}/runner/station.corecell.conf" > "${CLIENT}/app/config/station.conf"
+echo "wss://127.0.0.1:1" > "${CLIENT}/app/config/tc.uri"
+cp "${M}/ca.pem" "${CLIENT}/app/config/tc.trust"
+cp "${M}/client.pem" "${CLIENT}/app/config/tc.crt"
+for KEY in client.key client.sec1.der client.p8.der; do
+    cp "${M}/${KEY}" "${CLIENT}/app/config/tc.key"
+    run_station "" "${CLIENT}" "Connecting to INFOS: wss://127.0.0.1:1" "${STAND_IN[@]}" -- start
+    stop_station
+    reject "${OUTPUT}" "station log (${KEY})" "Parsing key" "key/cert rejected by MBedTLS"
+    echo "   ${KEY}: accepted"
+done
+head -c 64 "${M}/client.p8.der" > "${CLIENT}/app/config/tc.key"
+run_station "" "${CLIENT}" "key/cert rejected by MBedTLS" "${STAND_IN[@]}" -- start
+stop_station
+expect "${OUTPUT}" "station log (truncated key)" "Parsing key"
+reject "${OUTPUT}" "station log (truncated key)" "Connecting to INFOS"
+echo "   truncated key: refused"
 
 # -----------------------------------------------------------------------------
 # Static configurations and whitelists

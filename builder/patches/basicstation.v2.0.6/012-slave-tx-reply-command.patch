@@ -1,0 +1,38 @@
+Subject: Wait for the TX reply tagged with the command sent
+
+In master/slave builds the slave answers a TX request in the request's
+own buffer, so its reply carries the command it received. With nocca
+that command is RAL_CMD_TX_NOCCA, but the master always waited for
+RAL_CMD_TX. It took the reply for unexpected data and aborted:
+
+  Slave (0) sent unexpected data: cmd=5 size=16
+
+This hits every downlink of a gateway in a CCA region (KR920, AS923-1)
+whose server sets nocca. The master now waits for the command it sent.
+
+diff --git a/src-linux/ral_master.c b/src-linux/ral_master.c
+index 2a8d791..7b27384 100644
+--- a/src-linux/ral_master.c
++++ b/src-linux/ral_master.c
+@@ -461,7 +461,11 @@ int ral_tx (txjob_t* txjob, s2ctx_t* s2ctx, int nocca) {
+         return RAL_TX_FAIL;
+     struct ral_tx_req req;
+     memset(&req, 0, sizeof(req));
+-    req.cmd = nocca ? RAL_CMD_TX_NOCCA : RAL_CMD_TX;
++    // The slave answers in the request's own buffer, so its reply carries the
++    // command it was sent. Waiting for any other command would take a nocca
++    // reply for unexpected data, which aborts station.
++    u1_t tx_cmd = nocca ? RAL_CMD_TX_NOCCA : RAL_CMD_TX;
++    req.cmd = tx_cmd;
+     req.rctx = txjob->rctx;
+     req.rps = (s2e_dr2rps(s2ctx, txjob->dr)
+                | (txjob->txflags & TXFLAG_BCN ? RPS_BCN : 0));
+@@ -477,7 +481,7 @@ int ral_tx (txjob_t* txjob, s2ctx_t* s2ctx, int nocca) {
+         return RAL_TX_OK;
+     struct ral_response resp;
+     u1_t buf[PIPE_BUF];
+-    if( !read_slave_pipe(slave, buf, PIPE_BUF, RAL_CMD_TX, &resp) )
++    if( !read_slave_pipe(slave, buf, PIPE_BUF, tx_cmd, &resp) )
+         return TXSTATUS_IDLE;
+     return resp.status;
+ }

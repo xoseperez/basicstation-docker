@@ -1,0 +1,118 @@
+Subject: Start timesync afresh when a radio restarts
+
+When the master restarts a radio slave, the new slave starts a new
+xtime session. Timesync kept comparing the new session's timestamps
+with the last ones of the old session. Every sample then looked like a
+huge drift or a counter that wasn't ticking, and was dropped before it
+could replace the old reference, so the old session stayed current for
+good. Every xtime of the new session was then rejected as obsolete, and
+all class A downlinks on that radio were dropped "due to time
+conversion problems" until the next router_config. On radio 0 the PPS
+sync and the GPS time mapping stayed stale too.
+
+ts_restartTxunit() resets what ts_iniTimesync() sets up for one radio,
+to the same values. For radio 0 that includes the PPS state and the
+timesync with the LNS, so GPS time is acquired again as at start: the
+first PPS pulse of the new session starts a new volley. The sync
+quality window pools all radios and is kept.
+
+The master calls it when it starts a replacement slave, whatever
+session number the new slave picks. ts_updateTimesync() also calls it
+when it sees the session change, as a fallback for a radio layer that
+doesn't report its restarts. That check comes before the quality check,
+so a poor first sample can't leave the old session in place.
+
+diff --git a/src-linux/ral_master.c b/src-linux/ral_master.c
+index 7b27384..3c08121 100644
+--- a/src-linux/ral_master.c
++++ b/src-linux/ral_master.c
+@@ -421,6 +421,9 @@ static void restart_slave (tmr_t* tmr) {
+     close(up[1]);
+     close(dn[0]);
+     slave->pid = pid;
++    // The new slave starts a new xtime session. Timesync must not compare it
++    // with the old one, whatever session number the slave happens to pick.
++    ts_restartTxunit(slaveIdx);
+     send_config(slave);
+     pipe_read(slave->up);
+     rt_yieldTo(&slave->tmr, recheck_slave);
+diff --git a/src/timesync.c b/src/timesync.c
+index 98bc7c3..3a11545 100644
+--- a/src/timesync.c
++++ b/src/timesync.c
+@@ -171,7 +171,55 @@ ustime_t ts_normalizeTimespanMCU (ustime_t timespan) {
+     return (ustime_t)round( timespan / (1.0 + sum_mcu_drifts / (PPM*iPPM_SCALE) / N_DRIFTS) );
+ }
+ 
++// A radio that restarts gets a new xtime session, and timesync for it must
++// start from scratch. Comparing the new session's timestamps with the old
++// one's gives bogus drifts, and the old reference is never replaced: every
++// new sample looks out of range and is dropped before it can become one, so
++// every xtime of the new session is then rejected as obsolete and downlinks
++// on that radio stop until the next router_config.
++// This resets what ts_iniTimesync sets up for that radio, to the same values.
++// Radio 0 also holds the PPS sync and, through the timesync with the LNS, the
++// mapping to GPS time. Both restart as at station start.
++// The sync quality window pools samples from every radio, and one radio's
++// restart doesn't make them wrong, so it stays.
++void ts_restartTxunit (u1_t txunit) {
++    if( txunit >= MAX_TXUNITS || timesyncs[txunit].ustime == 0 )
++        return;  // never synced - still in its initial state
++    LOG(MOD_SYN|INFO, "SX130X#%d radio restarted: timesync starts afresh", txunit);
++    memset(&txunit_stats[txunit], 0, sizeof(txunit_stats[txunit]));
++    // A zero threshold would count every drift as excessive
++    txunit_stats[txunit].drift_thres = MAX_MCU_DRIFT_THRES;
++    memset(&timesyncs[txunit], 0, sizeof(timesyncs[txunit]));
++    if( txunit != 0 )
++        return;
++    int hadPps = ppsOffset >= 0 || gpsOffset != 0 || ppsSync.pps_xtime != 0;
++    sum_mcu_drifts = 0;
++    ppsOffset = -1;
++    gpsOffset = 0;
++    memset(&ppsSync, 0, sizeof(ppsSync));
++    no_pps_thres = NO_PPS_ALARM_INI;
++    pps_drifts_widx = 0;
++    syncWobble = -1;
++    // The first PPS pulse of the new session starts a new volley of timesync
++    // messages to the LNS, which is how GPS time comes back.
++    syncLnsCnt = 0;
++    lastReport = 0;
++    rt_clrTimer(&syncLnsTmr);
++    if( hadPps )
++        LOG(MOD_SYN|WARNING, "PPS/GPS sync reset after radio restart");
++}
++
+ ustime_t ts_updateTimesync (u1_t txunit, int quality, const timesync_t* curr) {
++    timesync_t* last = &timesyncs[txunit];
++    // A master restarting a radio slave reports it itself. This catches a
++    // radio layer that changes session without telling timesync. It comes
++    // before the quality check, so a poor first sample of the new session
++    // can't leave the old one in place.
++    if( last->ustime != 0 && ral_xtime2sess(curr->xtime) != ral_xtime2sess(last->xtime) ) {
++        LOG(MOD_SYN|INFO, "SX130X#%d xtime session changed %d -> %d",
++            txunit, ral_xtime2sess(last->xtime), ral_xtime2sess(curr->xtime));
++        ts_restartTxunit(txunit);
++    }
+     syncQual[syncQual_widx] = quality;
+     syncQual_widx = (syncQual_widx + 1) % N_SYNC_QUAL;
+     if( syncQual_widx == 0 ) {
+@@ -188,7 +236,6 @@ ustime_t ts_updateTimesync (u1_t txunit, int quality, const timesync_t* curr) {
+         return TIMESYNC_RADIO_INTV;
+     }
+ 
+-    timesync_t* last = &timesyncs[txunit];
+     if( last->ustime == 0 ) {
+         // Very first call - just setup last
+         *last = *curr;
+diff --git a/src/timesync.h b/src/timesync.h
+index 2e5b007..5a94b22 100644
+--- a/src/timesync.h
++++ b/src/timesync.h
+@@ -49,6 +49,7 @@ ustime_t ts_updateTimesync (u1_t txunit, int quality, const timesync_t* curr);
+ void     ts_setTimesyncLns (ustime_t xtime, sL_t gpstime);
+ void     ts_processTimesyncLns (ustime_t txtime, ustime_t rxtime, sL_t servertime);
+ void     ts_iniTimesync ();
++void     ts_restartTxunit (u1_t txunit);
+ 
+ // ------------------------------
+ // Used by RAL impl only
