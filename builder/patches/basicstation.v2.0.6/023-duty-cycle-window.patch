@@ -1,0 +1,1263 @@
+Subject: Limit EU868 duty cycle by each band's airtime in the last hour
+
+Station enforced EU868 duty cycle as a pause after each frame: the frame's airtime times the band's rate. ETSI EN 300 220 measures duty cycle over an hour, so a burst that fits the hour's budget was refused. A gateway acknowledging one device every few seconds had most of its downlinks refused while it had used a few seconds of a 36 s budget. Station also knew three budgets where the band plan has six: 865-868 MHz counted as 0.1 % instead of 1 %, and 868.0-868.6 and 869.7-870 MHz shared one budget. A frequency between bands, such as 868.65 MHz, was allowed at 0.1 %, where no rule allows it at all. And every reconnect to the LNS, or new router_config, forgot what had been sent.
+
+Each downlink now belongs to the first band of ERC 70-03 / ETSI EN 300 220-2 (K, L, M, N, P, Q) whose range holds its frequency and whose maximum EIRP is at least its own, as ChirpStack Concentratord chooses it. It is sent only if that band's airtime in the hour ending with the frame, plus its own, is within the band's budget: 3.6 s, 36 s or 360 s. A frame in no band is refused, even with nodc. nodc still lifts the limit, but airtime is recorded either way, so turning it off again does not start from an empty hour. The record lives outside the connection state and only a restart clears it.
+
+Memory is fixed: per TX unit, 61 one-minute slots per band of exact microseconds, 1468 bytes, 5872 bytes for four TX units. Each frame is split across the minutes it spans. The hour's sum is never below the exact airtime and above it by at most the oldest minute, so a band reopens at most a minute later than under the exact rule, never sooner. The collision check with the frame on air now runs before the duty cycle check, so every hour the scheduler asks about ends after every recorded frame, where that bound holds. A frame abandoned as not emitting is counted too, since the radio may have sent part of it.
+
+The refusal is logged at VERBOSE with the band, the airtime used and allowed in the hour, and when the frame would fit.
+
+The new self-test checks the band table at every edge, concentratord's own cases, and the slots against an exact frame list over stress hours and random histories.
+
+Concentratord (MIT) is credited where its rules and test cases are re-implemented; no code was copied.
+
+diff --git a/src/dutycycle.c b/src/dutycycle.c
+new file mode 100644
+index 0000000..e2c1ddd
+--- /dev/null
++++ b/src/dutycycle.c
+@@ -0,0 +1,267 @@
++/*
++ * --- Revised 3-Clause BSD License ---
++ * Copyright Xose Pérez 2026. All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without modification,
++ * are permitted provided that the following conditions are met:
++ *
++ *     * Redistributions of source code must retain the above copyright notice,
++ *       this list of conditions and the following disclaimer.
++ *     * Redistributions in binary form must reproduce the above copyright notice,
++ *       this list of conditions and the following disclaimer in the documentation
++ *       and/or other materials provided with the distribution.
++ *     * Neither the name of the copyright holder nor the names of its
++ *       contributors may be used to endorse or promote products derived from this
++ *       software without specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
++ * ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++ * (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
++ * OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
++ * NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN
++ * IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++// EU868 duty cycle over a one-hour window, per band and per TX unit.
++//
++// The band table, the way a frame is matched to a band, and the window rule
++// follow ChirpStack Concentratord 4.7.1 (commit 0904a8d,
++// libconcentratord/src/regulation/; MIT licence, (c) 2022 Orne Brocaar),
++// re-implemented here in C. No code was copied.
++//
++// Concentratord labels the low-power 869.7-870 MHz entry "P". Here it is Q,
++// like the other 869.7-870 MHz entry, as in ETSI EN 300 220-2.
++//
++// The rule. A frame belongs to the first band whose range [min,max) holds its
++// frequency and whose maximum EIRP is at least the frame's. It may be sent if
++// the airtime already sent in that band, in the hour that ends with the frame,
++// plus the frame's own airtime, is at most the band's budget: its duty cycle
++// times one hour. A frame that fills the budget exactly is accepted.
++//
++// Where this differs from concentratord. Concentratord keeps every frame of
++// the hour in a list that grows with the traffic. Here memory is fixed: each
++// band keeps 61 one-minute slots of airtime, and each frame's airtime is split
++// exactly, in microseconds, across the minutes it spans. The airtime in an
++// hour is the sum of the slots of the minutes the hour touches. That sum:
++//  - is never below the exact airtime in the hour, since every recorded
++//    microsecond inside the hour lies in a minute the sum includes;
++//  - is above it by at most the content of the oldest minute, the only one
++//    that can stick out of the hour, and a slot holds at most 60 s.
++// A band therefore reopens at most one minute later than under the exact
++// rule, never earlier. Rounding each part to coarser units would break the
++// first bound, or add up past the second over tens of thousands of frames.
++//
++// Concentratord also counts frames from the moment they are queued. Station
++// counts a frame once it is on air, and checks a frame both when it is queued
++// and again when it starts, so the budget is never exceeded either way.
++
++#include "dutycycle.h"
++
++#define DC_MINUTE  ((ustime_t)60000000)
++#define DC_HOUR    (60*DC_MINUTE)
++
++static const struct {
++    u4_t minFreq;   // Hz, inclusive
++    u4_t maxFreq;   // Hz, exclusive
++    s2_t maxEirp;   // 1/TXPOW_SCALE dBm
++    s1_t band;
++} BANDS[] = {
++    // Order matters: the first match wins. The 869.7-870 MHz entry without a
++    // limit only holds frames at 9 dBm or less, so it comes before Q.
++    { 863000000, 865000000, 16*TXPOW_SCALE, DC_BAND_K     },
++    { 865000000, 868000000, 16*TXPOW_SCALE, DC_BAND_L     },
++    { 868000000, 868600000, 16*TXPOW_SCALE, DC_BAND_M     },
++    { 868700000, 869200000, 16*TXPOW_SCALE, DC_BAND_N     },
++    { 869400000, 869650000, 29*TXPOW_SCALE, DC_BAND_P     },
++    { 869700000, 870000000,  9*TXPOW_SCALE, DC_BAND_Q_LOW },
++    { 869700000, 870000000, 16*TXPOW_SCALE, DC_BAND_Q     },
++};
++
++// Duty cycle in per mille of the hour
++static const u2_t PERMILLE[DC_NTRACKED] = {
++    [DC_BAND_K] =   1,
++    [DC_BAND_L] =  10,
++    [DC_BAND_M] =  10,
++    [DC_BAND_N] =   1,
++    [DC_BAND_P] = 100,
++    [DC_BAND_Q] =  10,
++};
++
++static const char BAND_NAMES[DC_NBANDS][2] = {
++    [DC_BAND_K] = "K",
++    [DC_BAND_L] = "L",
++    [DC_BAND_M] = "M",
++    [DC_BAND_N] = "N",
++    [DC_BAND_P] = "P",
++    [DC_BAND_Q] = "Q",
++    [DC_BAND_Q_LOW] = "Q",
++};
++
++static dc_unit_t dc_static[MAX_TXUNITS];
++dc_unit_t* dc_units = dc_static;
++
++
++// Times before station's clock started can't hold recorded airtime, so the
++// callers clamp them to 0 first: C's division would put a negative time in
++// the wrong minute, and a negative minute outside the ring.
++static inline s4_t minuteOf (ustime_t t) {
++    return (s4_t)(t / DC_MINUTE);
++}
++
++// The minute holding the last microsecond before end
++static inline s4_t lastMinute (ustime_t end) {
++    return minuteOf(end > 0 ? end-1 : 0);
++}
++
++static inline u4_t* slotOf (dc_unit_t* u, int band, s4_t minute) {
++    return &u->us[band][minute % DC_SLOTS];
++}
++
++
++int dc_band (u4_t freq, s2_t txpow) {
++    for( int i=0; i < (int)SIZE_ARRAY(BANDS); i++ ) {
++        if( freq >= BANDS[i].minFreq && freq < BANDS[i].maxFreq && txpow <= BANDS[i].maxEirp )
++            return BANDS[i].band;
++    }
++    return DC_NOBAND;
++}
++
++
++str_t dc_bandName (int band) {
++    return band >= 0 && band < DC_NBANDS ? BAND_NAMES[band] : "-";
++}
++
++
++// The airtime a band allows in one hour. The low-power Q entry has no limit.
++ustime_t dc_budget (int band) {
++    if( band == DC_BAND_Q_LOW )
++        return USTIME_MAX;
++    if( band < 0 || band >= DC_NTRACKED )
++        return 0;
++    return DC_HOUR / 1000 * PERMILLE[band];
++}
++
++
++// Airtime of a band in the hour [end-1h, end), summed over the slots of the
++// minutes that hour touches. Minutes after the newest one recorded hold
++// nothing yet. Only the minutes the ring still holds are summed: a window
++// that ends before the newest recorded minute may need an older one, which
++// is why dc_canTx refuses such a window instead of trusting this sum.
++ustime_t dc_used (u1_t txunit, int band, ustime_t end) {
++    if( txunit >= MAX_TXUNITS || band < 0 || band >= DC_NTRACKED || end <= 0 )
++        return 0;
++    dc_unit_t* u = &dc_units[txunit];
++    ustime_t beg = end - DC_HOUR;
++    s4_t first = minuteOf(beg > 0 ? beg : 0);
++    s4_t last  = lastMinute(end);
++    if( last > u->headMin )
++        last = u->headMin;
++    if( first < u->headMin - (DC_SLOTS-1) )
++        first = u->headMin - (DC_SLOTS-1);
++    ustime_t sum = 0;
++    for( s4_t m=first; m <= last; m++ )
++        sum += *slotOf(u, band, m);
++    return sum;
++}
++
++
++int dc_canTx (u1_t txunit, int band, ustime_t txtime, ustime_t airtime) {
++    if( band == DC_BAND_Q_LOW )
++        return 1;  // no limit: on one radio the exact rule can never refuse it
++    if( txunit >= MAX_TXUNITS || band < 0 || band >= DC_NTRACKED )
++        return 0;
++    ustime_t end = txtime + airtime;
++    // The ring no longer holds the oldest minute of a window that ends before
++    // the newest recorded minute. Refuse rather than sum short. The scheduler
++    // only checks frames that start once the frame on air on the same TX unit
++    // has ended, so it gets here only just after abandoning a frame, which is
++    // recorded whole. Refusing then errs on the safe side.
++    if( lastMinute(end) < dc_units[txunit].headMin )
++        return 0;
++    return dc_used(txunit, band, end) + airtime <= dc_budget(band);
++}
++
++
++// Count a frame that went on air. Its airtime is split exactly across the
++// minutes it spans. Slots of minutes that the newest minute leaves behind
++// are cleared as it advances.
++void dc_record (u1_t txunit, int band, ustime_t txtime, ustime_t airtime) {
++    if( txunit >= MAX_TXUNITS || band < 0 || band >= DC_NTRACKED || airtime <= 0 )
++        return;
++    ustime_t beg = txtime;
++    ustime_t end = txtime + airtime;
++    if( end <= 0 )
++        return;
++    if( beg < 0 )
++        beg = 0;
++    dc_unit_t* u = &dc_units[txunit];
++    s4_t last = lastMinute(end);
++    if( last > u->headMin ) {
++        s4_t m = u->headMin + 1;
++        if( m < last - (DC_SLOTS-1) )
++            m = last - (DC_SLOTS-1);   // every slot gets cleared at most once
++        for( ; m <= last; m++ ) {
++            for( int b=0; b < DC_NTRACKED; b++ )
++                *slotOf(u, b, m) = 0;
++        }
++        u->headMin = last;
++    }
++    // Minutes older than the ring holds can't be in any window it answers
++    ustime_t oldest = (ustime_t)(u->headMin - (DC_SLOTS-1)) * DC_MINUTE;
++    if( beg < oldest )
++        beg = oldest;
++    while( beg < end ) {
++        s4_t m = minuteOf(beg);
++        ustime_t mend = (ustime_t)(m+1) * DC_MINUTE;
++        ustime_t e = end < mend ? end : mend;
++        *slotOf(u, band, m) += (u4_t)(e - beg);
++        beg = e;
++    }
++}
++
++
++// How long after txtime a frame of this airtime would first be accepted, if
++// nothing else is sent: 0 if it is accepted now, USTIME_MAX if its airtime
++// alone exceeds the band's budget.
++//
++// With nothing else sent, the sum for a start time t can only fall as t
++// grows. The window's newer end adds nothing, since minutes after the newest
++// recorded one are empty. Its older end drops one whole minute m when
++// t+airtime-1h reaches the start of minute m+1. So the sum is a falling step
++// function, which changes only at t = (m+1)*1min + 1h - airtime.
++//
++// Before that applies, the window must end in the newest recorded minute or
++// later, which first happens at t_edge = headMin*1min + 1us - airtime; until
++// then dc_canTx refuses at the ring's edge. The search starts at
++// max(txtime, t_edge) and tries each step after it, oldest first: at most
++// 1 + 61 calls. The first time accepted is the earliest one dc_canTx accepts.
++ustime_t dc_freesIn (u1_t txunit, int band, ustime_t txtime, ustime_t airtime) {
++    if( band == DC_BAND_Q_LOW )
++        return 0;
++    if( txunit >= MAX_TXUNITS || band < 0 || band >= DC_NTRACKED || airtime > dc_budget(band) )
++        return USTIME_MAX;
++    ustime_t t0 = (ustime_t)dc_units[txunit].headMin * DC_MINUTE + 1 - airtime;
++    if( t0 < txtime )
++        t0 = txtime;
++    if( dc_canTx(txunit, band, t0, airtime) )
++        return t0 - txtime;
++    ustime_t beg = t0 + airtime - DC_HOUR;
++    s4_t first = minuteOf(beg > 0 ? beg : 0);
++    s4_t last  = dc_units[txunit].headMin;
++    for( s4_t m=first; m <= last; m++ ) {
++        ustime_t t = (ustime_t)(m+1) * DC_MINUTE + DC_HOUR - airtime;
++        if( t > t0 && dc_canTx(txunit, band, t, airtime) )
++            return t - txtime;
++    }
++    return USTIME_MAX;  // not reached: once the newest minute has left the window, the band is empty
++}
++
++
++// Forget all recorded airtime, in whatever storage dc_units points at
++void dc_reset () {
++    memset(dc_units, 0, sizeof(dc_unit_t) * MAX_TXUNITS);
++}
+diff --git a/src/dutycycle.h b/src/dutycycle.h
+new file mode 100644
+index 0000000..9395600
+--- /dev/null
++++ b/src/dutycycle.h
+@@ -0,0 +1,84 @@
++/*
++ * --- Revised 3-Clause BSD License ---
++ * Copyright Xose Pérez 2026. All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without modification,
++ * are permitted provided that the following conditions are met:
++ *
++ *     * Redistributions of source code must retain the above copyright notice,
++ *       this list of conditions and the following disclaimer.
++ *     * Redistributions in binary form must reproduce the above copyright notice,
++ *       this list of conditions and the following disclaimer in the documentation
++ *       and/or other materials provided with the distribution.
++ *     * Neither the name of the copyright holder nor the names of its
++ *       contributors may be used to endorse or promote products derived from this
++ *       software without specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
++ * ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++ * (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
++ * OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
++ * NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN
++ * IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++// EU868 duty cycle: which band of ERC Recommendation 70-03 / ETSI EN 300 220-2
++// a downlink falls in, and how much airtime each band has used in the hour
++// that ends with a frame. See dutycycle.c for the rule and where it comes from.
++
++#ifndef _dutycycle_h_
++#define _dutycycle_h_
++
++#include "rt.h"
++#include "s2conf.h"
++
++enum {
++    DC_BAND_K,                    // 863.0-865.0 MHz,  0.1 %, <= 16 dBm EIRP
++    DC_BAND_L,                    // 865.0-868.0 MHz,  1 %,   <= 16 dBm
++    DC_BAND_M,                    // 868.0-868.6 MHz,  1 %,   <= 16 dBm
++    DC_BAND_N,                    // 868.7-869.2 MHz,  0.1 %, <= 16 dBm
++    DC_BAND_P,                    // 869.4-869.65 MHz, 10 %,  <= 29 dBm
++    DC_BAND_Q,                    // 869.7-870.0 MHz,  1 %,   <= 16 dBm
++    DC_NTRACKED,                  // the bands above have an hourly budget
++    DC_BAND_Q_LOW = DC_NTRACKED,  // 869.7-870.0 MHz,  no limit, <= 9 dBm
++    DC_NBANDS,
++    DC_NOBAND = -1
++};
++
++// One-minute airtime slots per band. The hour that ends at an arbitrary time
++// touches 61 minutes, so 61 slots are needed for the oldest, partly covered
++// minute to still be there.
++enum { DC_SLOTS = 61 };
++
++// The airtime record of one TX unit. All bands share the newest minute
++// recorded (headMin): their rings hold minutes headMin-60 .. headMin.
++// Slots hold exact microseconds. One TX unit sends one frame at a time, so a
++// slot never holds more than a minute's worth, 60 000 000 us.
++typedef struct dc_unit {
++    s4_t headMin;
++    u4_t us[DC_NTRACKED][DC_SLOTS];
++} dc_unit_t;
++
++// The records of all TX units, MAX_TXUNITS entries. It points at a static,
++// zeroed array by default. A port may point it at its own zeroed
++// dc_unit_t[MAX_TXUNITS] once, before station starts, to choose where that
++// memory lives. Nothing but a restart resets it: a reconnect to the LNS or a
++// new router_config must not hand the gateway a fresh hour.
++extern dc_unit_t* dc_units;
++
++// Times are station's monotonic clock in us, at or after 0. txpow is the EIRP
++// planned for the frame, in 1/TXPOW_SCALE dBm.
++int      dc_band     (u4_t freq, s2_t txpow);
++str_t    dc_bandName (int band);
++ustime_t dc_budget   (int band);
++ustime_t dc_used     (u1_t txunit, int band, ustime_t end);
++int      dc_canTx    (u1_t txunit, int band, ustime_t txtime, ustime_t airtime);
++void     dc_record   (u1_t txunit, int band, ustime_t txtime, ustime_t airtime);
++ustime_t dc_freesIn  (u1_t txunit, int band, ustime_t txtime, ustime_t airtime);
++void     dc_reset    ();
++
++#endif // _dutycycle_h_
+diff --git a/src/s2e.c b/src/s2e.c
+index 8663bce..6f26e1c 100644
+--- a/src/s2e.c
++++ b/src/s2e.c
+@@ -31,6 +31,7 @@
+ #include "uj.h"
+ #include "ral.h"
+ #include "s2e.h"
++#include "dutycycle.h"
+ #include "kwcrc.h"
+ #include "timesync.h"
+ 
+@@ -51,8 +52,6 @@ static void s2e_bcntimeout (tmr_t* tmr);
+ 
+ static void setDC (s2ctx_t* s2ctx, ustime_t t) {
+     for( u1_t u=0; u<MAX_TXUNITS; u++ ) {
+-        for( u1_t i=0; i<DC_NUM_BANDS; i++ )
+-            s2ctx->txunits[u].dc_eu868bands[i] = t;
+         for( u1_t i=0; i<MAX_DNCHNLS; i++ )
+             s2ctx->txunits[u].dc_perChnl[i] = t;
+     }
+@@ -206,13 +205,6 @@ void s2e_flushRxjobs (s2ctx_t* s2ctx) {
+ // --------------------------------------------------------------------------------
+ 
+ 
+-static const u2_t DC_EU868BAND_RATE[] = {
+-    [DC_DECI ]=   10,
+-    [DC_CENTI]=  100,
+-    [DC_MILLI]= 1000,
+-};
+-
+-
+ static ustime_t _calcAirTime (rps_t rps, u1_t plen, u1_t nocrc, u2_t preamble) {
+     if( preamble == 0 )
+         preamble = 8;
+@@ -358,26 +350,21 @@ static void check_dr (s2ctx_t* s2ctx, ujdec_t* ujd, u1_t* pdr) {
+     *pdr = dr;
+ }
+ 
+-static int freq2band (u4_t freq) {
+-    if( freq >= 869400000 && freq <= 869650000 )
+-        return DC_DECI;
+-    if( (freq >= 868000000 && freq <= 868600000) || (freq >= 869700000 && freq <= 870000000) )
+-        return DC_CENTI;
+-    return DC_MILLI;
++// Count a frame against its EU868 band's hourly budget. This happens whether
++// or not nodc is set, so that turning nodc off again does not start from an
++// empty hour.
++static void update_bandDC (s2ctx_t* s2ctx, txjob_t* txj) {
++    if( s2ctx->region != J_EU868 )
++        return;
++    int band = dc_band(txj->freq, txj->txpow);
++    dc_record(txj->txunit, band, txj->txtime, txj->airtime);
++    LOG(MOD_S2E|XDEBUG, "DC EU868 band %s: %~T used in the hour (txtime=%>.3T airtime=%~T)",
++        dc_bandName(band), dc_used(txj->txunit, band, txj->txtime + txj->airtime),
++        rt_ustime2utc(txj->txtime), (ustime_t)txj->airtime);
+ }
+ 
+ static void update_DC (s2ctx_t* s2ctx, txjob_t* txj) {
+-    if( s2ctx->region == J_EU868 ) {
+-        u1_t band = freq2band(txj->freq);
+-        ustime_t* dcbands = s2ctx->txunits[txj->txunit].dc_eu868bands;
+-        ustime_t t = dcbands[band];
+-        // Update unless disabled or blocked
+-        if( t != USTIME_MIN && t != USTIME_MAX ) {
+-            dcbands[band] = t = txj->txtime + txj->airtime * DC_EU868BAND_RATE[band];
+-            LOG(MOD_S2E|XDEBUG, "DC EU band %d blocked until %>.3T (txtime=%>.3T airtime=%~T)",
+-                DC_EU868BAND_RATE[band], rt_ustime2utc(t), rt_ustime2utc(txj->txtime), (ustime_t)txj->airtime);
+-        }
+-    }
++    update_bandDC(s2ctx, txj);
+     int dnchnl = txj->dnchnl;
+     ustime_t* dclist = s2ctx->txunits[txj->txunit].dc_perChnl;
+     ustime_t t = dclist[dnchnl];
+@@ -477,20 +464,33 @@ static int altTxTime (s2ctx_t* s2ctx, txjob_t* txjob, ustime_t earliest) {
+ 
+ 
+ static int s2e_canTxEU868 (s2ctx_t* s2ctx, txjob_t* txjob, int* ccaDisabled) {
+-    ustime_t txtime = txjob->txtime;
+-    ustime_t band_exp = s2ctx->txunits[txjob->txunit].dc_eu868bands[freq2band(txjob->freq)];
+-    if( txtime >= band_exp ) {
+-        
++    int band = dc_band(txjob->freq, txjob->txpow);
++    if( band == DC_NOBAND ) {
++        // Outside every band, or above the band's power: no rule allows it,
++        // so nodc doesn't either
++        LOG(MOD_S2E|VERBOSE, "%J %F - no EU868 band for this frequency at %.1f dBm",
++            txjob, txjob->freq, (double)txjob->txpow/TXPOW_SCALE);
++        return 0;
++    }
++    if( s2e_dcDisabled || dc_canTx(txjob->txunit, band, txjob->txtime, txjob->airtime) )
+         return 1;   // clear channel analysis not required
++    ustime_t budget = dc_budget(band);
++    if( txjob->airtime > budget ) {
++        LOG(MOD_S2E|VERBOSE, "%J %F - band %s duty cycle: needs %~T, more than the %~T allowed in the hour",
++            txjob, txjob->freq, dc_bandName(band), (ustime_t)txjob->airtime, budget);
++    } else {
++        LOG(MOD_S2E|VERBOSE, "%J %F - band %s duty cycle: %~T used, %~T allowed in the hour, frees in %~T",
++            txjob, txjob->freq, dc_bandName(band),
++            dc_used(txjob->txunit, band, txjob->txtime + txjob->airtime), budget,
++            dc_freesIn(txjob->txunit, band, txjob->txtime, txjob->airtime));
+     }
+-    // No DC in band
+-    LOG(MOD_S2E|VERBOSE, "%J %F - no DC in band: txtime=%>.3T free=%>.3T",
+-        txjob, txjob->freq, rt_ustime2utc(txtime), rt_ustime2utc(band_exp));
+     return 0;
+ }
+ 
+ 
+ static int s2e_canTxPerChnlDC (s2ctx_t* s2ctx, txjob_t* txjob, int* ccaDisabled) {
++    if( s2e_dcDisabled )
++        return 2;  // can send if channel clear
+     ustime_t txtime = txjob->txtime;
+     ustime_t chfree = s2ctx->txunits[txjob->txunit].dc_perChnl[txjob->dnchnl];
+     if( txtime >= chfree )
+@@ -498,14 +498,6 @@ static int s2e_canTxPerChnlDC (s2ctx_t* s2ctx, txjob_t* txjob, int* ccaDisabled)
+     LOG(MOD_S2E|VERBOSE, "%J %F - no DC in channel: txtime=%>.3T until=%>.3T",
+         txjob, txjob->freq, rt_ustime2utc(txtime), rt_ustime2utc(chfree));
+     return 0;
+-
+-    ustime_t band_exp = s2ctx->txunits[txjob->txunit].dc_eu868bands[freq2band(txjob->freq)];
+-    if( txtime >= band_exp )
+-        return 1;   // clear channel analysis not required
+-    // No DC in band
+-    LOG(MOD_S2E|VERBOSE, "%J %F - no DC in band: txtime=%>.3T free=%>.3T",
+-        txjob, txjob->freq, rt_ustime2utc(txtime), rt_ustime2utc(band_exp));
+-    return 0;
+ }
+ 
+ 
+@@ -514,8 +506,8 @@ static int s2e_canTxPerChnlDC (s2ctx_t* s2ctx, txjob_t* txjob, int* ccaDisabled)
+ // Independent on antenna choice:
+ //  - if too late, try alternative TX times, if out of alternatives drop it
+ // Per antenna, start with preferred antenna and then try alternative antennas:
+-//  - definitely no duty cycle, thus the frame can't be sent for sure. If it could be sent under CCA enter it
+ //  - collision with ongoing TX on current antenna (never stop a running TX)
++//  - definitely no duty cycle, thus the frame can't be sent for sure. If it could be sent under CCA enter it
+ // If not excluded enter based on txtime. If txtime is head of txunit queue reset processing timer
+ // to kick start s2e_nextTxAction
+ //
+@@ -561,9 +553,6 @@ int s2e_addTxjob (s2ctx_t* s2ctx, txjob_t* txjob, int relocate, ustime_t now) {
+         }
+     }
+   start: {
+-        int ccaDisabled = 0;
+-        if( !s2e_dcDisabled && !(*s2ctx->canTx)(s2ctx, txjob, &ccaDisabled) )
+-            goto check_alt;
+         ustime_t txtime = txjob->txtime;
+         txidx_t* pidx = &s2ctx->txunits[txunit].head;
+         txidx_t  idx  = pidx[0];
+@@ -573,6 +562,13 @@ int s2e_addTxjob (s2ctx_t* s2ctx, txjob_t* txjob, int relocate, ustime_t now) {
+             LOG(MOD_S2E|DEBUG, "%J - frame colliding with ongoing TX on ant#%d", txjob, txunit);
+             goto check_alt;
+         }
++        // Duty cycle comes after the collision test. A frame it judges then
++        // starts after the frame on air has ended, so the hour it looks at
++        // ends after every frame recorded on this TX unit. The EU868 band
++        // window only bounds its error for such an hour.
++        int ccaDisabled = 0;
++        if( !(*s2ctx->canTx)(s2ctx, txjob, &ccaDisabled) )
++            goto check_alt;
+         // Insert into Q by ascending txtime
+         do {
+             if( idx == TXIDX_END  ||  txtime < curr->txtime ) {
+@@ -640,6 +636,10 @@ ustime_t s2e_nextTxAction (s2ctx_t* s2ctx, u1_t txunit) {
+                 LOG(MOD_S2E|ERROR, "%J - radio is not emitting frame - abandoning TX, trying alternative", curr);
+                 ral_txabort(txunit);
+                 curr->txflags &= ~TXFLAG_TXING;
++                // The radio may have emitted part of the frame before it was
++                // aborted, and doesn't say how much. Count all of it: that can
++                // only refuse more later, never let the band go over.
++                update_bandDC(s2ctx, curr);
+                 goto check_alt;
+             }
+             // Looks like it's on air
+@@ -691,7 +691,7 @@ ustime_t s2e_nextTxAction (s2ctx_t* s2ctx, u1_t txunit) {
+     // Txtime close enough to make a decision
+     // Check channel access
+     int ccaDisabled = s2e_ccaDisabled;
+-    if( !s2e_dcDisabled && !(*s2ctx->canTx)(s2ctx, curr, &ccaDisabled) )
++    if( !(*s2ctx->canTx)(s2ctx, curr, &ccaDisabled) )
+         goto check_alt;
+ 
+     // Check collision with subsequent frames and weigh priorities
+diff --git a/src/s2e.h b/src/s2e.h
+index 9125f68..7dea571 100644
+--- a/src/s2e.h
++++ b/src/s2e.h
+@@ -85,14 +85,12 @@ enum { PRIO_BEACON             = 128 };
+ 
+ 
+ 
+-enum { DC_DECI, DC_CENTI, DC_MILLI, DC_NUM_BANDS };
+ enum { MAX_DNCHNLS = 48 };
+ enum { MAX_UPCHNLS = MAX_130X * 10 };  // 10 channels per chip
+ enum { DR_CNT = 16 };
+ enum { DR_ILLEGAL = 16 };
+ 
+ typedef struct s2txunit {
+-    ustime_t dc_eu868bands[DC_NUM_BANDS];
+     ustime_t dc_perChnl[MAX_DNCHNLS+1];
+     txidx_t  head;
+     tmr_t    timer;
+diff --git a/src/selftest_dutycycle.c b/src/selftest_dutycycle.c
+new file mode 100644
+index 0000000..6c3ebe2
+--- /dev/null
++++ b/src/selftest_dutycycle.c
+@@ -0,0 +1,653 @@
++/*
++ * --- Revised 3-Clause BSD License ---
++ * Copyright Xose Pérez 2026. All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without modification,
++ * are permitted provided that the following conditions are met:
++ *
++ *     * Redistributions of source code must retain the above copyright notice,
++ *       this list of conditions and the following disclaimer.
++ *     * Redistributions in binary form must reproduce the above copyright notice,
++ *       this list of conditions and the following disclaimer in the documentation
++ *       and/or other materials provided with the distribution.
++ *     * Neither the name of the copyright holder nor the names of its
++ *       contributors may be used to endorse or promote products derived from this
++ *       software without specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
++ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
++ * ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
++ * (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
++ * OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
++ * NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN
++ * IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++// EU868 duty cycle: band choice and the hourly window in one-minute slots,
++// checked against an exact reference that keeps every frame, as
++// concentratord does. The bucketed sum must never be below the exact one, and
++// above it by at most the oldest slot it includes.
++//
++// The cases marked as concentratord's come from the unit tests of ChirpStack
++// Concentratord 4.7.1 (commit 0904a8d; MIT licence, (c) 2022 Orne Brocaar).
++
++#include <stdio.h>
++#include "selftests.h"
++#include "dutycycle.h"
++#include "s2e.h"
++
++#define US(x)    ((ustime_t)(x))
++#define MS(x)    ((ustime_t)(x)*1000)
++#define SEC(x)   ((ustime_t)(x)*1000000)
++#define MINUTE   SEC(60)
++#define HOUR     (60*MINUTE)
++#define DBM(x)   ((s2_t)((x)*TXPOW_SCALE))
++
++
++// --------------------------------------------------------------------------------
++// The exact reference: a plain list of frames, each summed by its overlap
++// with the hour. Only the self-tests build it.
++// --------------------------------------------------------------------------------
++
++typedef struct { ustime_t beg, air; } frame_t;
++
++enum { MAX_HIST = 256 };
++
++typedef struct {
++    int      n;
++    ustime_t lastEnd;
++    frame_t  f[MAX_HIST];
++} hist_t;
++
++static hist_t H;   // one TX unit and one band at a time
++
++static ustime_t overlap (ustime_t beg, ustime_t end, ustime_t wbeg, ustime_t wend) {
++    ustime_t lo = beg > wbeg ? beg : wbeg;
++    ustime_t hi = end < wend ? end : wend;
++    return hi > lo ? hi - lo : 0;
++}
++
++// Exact airtime of the reference in [end-1h, end); time starts at 0
++static ustime_t refUsed (ustime_t end) {
++    ustime_t wbeg = end - HOUR;
++    if( wbeg < 0 ) wbeg = 0;
++    ustime_t sum = 0;
++    for( int i=0; i < H.n; i++ )
++        sum += overlap(H.f[i].beg, H.f[i].beg + H.f[i].air, wbeg, end);
++    return sum;
++}
++
++static int refFits (int band, ustime_t txtime, ustime_t airtime) {
++    return refUsed(txtime + airtime) + airtime <= dc_budget(band);
++}
++
++static void histReset () {
++    dc_reset();
++    H.n = 0;
++    H.lastEnd = 0;
++}
++
++// Record a frame in both the slots and the reference
++static void rec (u1_t txunit, int band, ustime_t beg, ustime_t air) {
++    dc_record(txunit, band, beg, air);
++    TCHECK(H.n < MAX_HIST);
++    H.f[H.n].beg = beg;
++    H.f[H.n].air = air;
++    H.n += 1;
++    if( beg + air > H.lastEnd )
++        H.lastEnd = beg + air;
++}
++
++// Content of the oldest slot that dc_used includes for a window ending at end
++static ustime_t oldestSlot (u1_t txunit, int band, ustime_t end) {
++    dc_unit_t* u = &dc_units[txunit];
++    ustime_t wbeg = end - HOUR;
++    s4_t m = (s4_t)((wbeg > 0 ? wbeg : 0) / MINUTE);
++    if( m < u->headMin - (DC_SLOTS-1) )
++        m = u->headMin - (DC_SLOTS-1);
++    return u->us[band][m % DC_SLOTS];
++}
++
++static u4_t maxSlot (u1_t txunit) {
++    u4_t mx = 0;
++    for( int b=0; b < DC_NTRACKED; b++ )
++        for( int s=0; s < DC_SLOTS; s++ )
++            if( dc_units[txunit].us[b][s] > mx )
++                mx = dc_units[txunit].us[b][s];
++    return mx;
++}
++
++// The bounds that hold for every query the scheduler makes, which ends after
++// every frame recorded on its TX unit: never below the exact sum, and above
++// it by at most the oldest slot included.
++static void checkBounds (u1_t txunit, int band, ustime_t end) {
++    ustime_t used = dc_used(txunit, band, end);
++    ustime_t ref  = refUsed(end);
++    TCHECK(used >= ref);
++    TCHECK(used - ref <= oldestSlot(txunit, band, end));
++    TCHECK(maxSlot(txunit) <= 60000000);
++}
++
++// dc_freesIn gives the earliest time the bucket rule accepts: it accepts
++// then, and refuses a microsecond before. Where the reference's exact rule is
++// monotone - the query starts once every recorded frame has ended - that time
++// is not before the exact rule's earliest fit, and at most one bucket after.
++// Returns the delay found.
++static ustime_t checkFreesIn (u1_t txunit, int band, ustime_t txtime, ustime_t airtime) {
++    ustime_t d = dc_freesIn(txunit, band, txtime, airtime);
++    if( airtime > dc_budget(band) ) {
++        TCHECK(d == USTIME_MAX);
++        return d;
++    }
++    TCHECK(d >= 0 && d != USTIME_MAX);
++    ustime_t tb = txtime + d;
++    TCHECK(dc_canTx(txunit, band, tb, airtime));
++    if( d > 0 )
++        TCHECK(!dc_canTx(txunit, band, tb-1, airtime));
++    TCHECK(refFits(band, tb, airtime));   // follows from the bucket sum >= exact sum
++    if( txtime >= H.lastEnd ) {
++        // Earliest exact fit, by bisection over a monotone predicate
++        ustime_t lo = txtime, hi = tb;
++        if( !refFits(band, lo, airtime) ) {
++            while( hi - lo > 1 ) {
++                ustime_t mid = lo + (hi-lo)/2;
++                if( refFits(band, mid, airtime) ) hi = mid; else lo = mid;
++            }
++            lo = hi;
++        }
++        TCHECK(lo <= tb);
++        TCHECK(tb - lo <= MINUTE);
++    }
++    return d;
++}
++
++
++// --------------------------------------------------------------------------------
++// Band choice
++// --------------------------------------------------------------------------------
++
++static const struct { u4_t freq; s2_t txpow; s1_t band; } BAND_CASES[] = {
++    // Every range edge at 16 dBm, and the last hertz below it
++    { 862999999, DBM(16), DC_NOBAND     },
++    { 863000000, DBM(16), DC_BAND_K     },
++    { 864999999, DBM(16), DC_BAND_K     },
++    { 865000000, DBM(16), DC_BAND_L     },
++    { 867100000, DBM(16), DC_BAND_L     },
++    { 867999999, DBM(16), DC_BAND_L     },
++    { 868000000, DBM(16), DC_BAND_M     },
++    { 868599999, DBM(16), DC_BAND_M     },
++    { 868600000, DBM(16), DC_NOBAND     },
++    { 868650000, DBM(16), DC_NOBAND     },
++    { 868699999, DBM(16), DC_NOBAND     },
++    { 868700000, DBM(16), DC_BAND_N     },
++    { 868900000, DBM(16), DC_BAND_N     },
++    { 869199999, DBM(16), DC_BAND_N     },
++    { 869200000, DBM(16), DC_NOBAND     },
++    { 869399999, DBM(16), DC_NOBAND     },
++    { 869400000, DBM(16), DC_BAND_P     },
++    { 869649999, DBM(16), DC_BAND_P     },
++    { 869650000, DBM(16), DC_NOBAND     },
++    { 869699999, DBM(16), DC_NOBAND     },
++    { 869700000, DBM(16), DC_BAND_Q     },
++    { 869999999, DBM(16), DC_BAND_Q     },
++    { 870000000, DBM(16), DC_NOBAND     },
++    // Power edges: 9/10 and 16/17 dBm at 869.8 MHz, 29/30 dBm at 869.525 MHz
++    { 869800000, DBM(9),  DC_BAND_Q_LOW },
++    { 869800000, 91,      DC_BAND_Q     },  // 9.1 dBm
++    { 869800000, DBM(10), DC_BAND_Q     },
++    { 869800000, DBM(16), DC_BAND_Q     },
++    { 869800000, 161,     DC_NOBAND     },  // 16.1 dBm
++    { 869800000, DBM(17), DC_NOBAND     },
++    { 869700000, DBM(9),  DC_BAND_Q_LOW },
++    { 869700000, DBM(0),  DC_BAND_Q_LOW },
++    { 869525000, DBM(27), DC_BAND_P     },  // station's own EU868 power there
++    { 869525000, DBM(29), DC_BAND_P     },
++    { 869525000, DBM(30), DC_NOBAND     },
++    { 868100000, 161,     DC_NOBAND     },
++    // Concentratord's test_get_band
++    { 868100000, DBM(16), DC_BAND_M     },
++    // and the bands of its test_etsi_en_300_220
++    { 920000000, DBM(16), DC_NOBAND     },
++    { 863000000, DBM(17), DC_NOBAND     },
++    { 863000000, DBM(12), DC_BAND_K     },
++};
++
++static void test_bands () {
++    for( int i=0; i < (int)SIZE_ARRAY(BAND_CASES); i++ ) {
++        if( dc_band(BAND_CASES[i].freq, BAND_CASES[i].txpow) != BAND_CASES[i].band ) {
++            fprintf(stderr, "dc_band(%u, %d) = %d, expected %d\n",
++                    BAND_CASES[i].freq, BAND_CASES[i].txpow,
++                    dc_band(BAND_CASES[i].freq, BAND_CASES[i].txpow), BAND_CASES[i].band);
++            TFAIL(dc_band);
++        }
++    }
++    TCHECK(strcmp(dc_bandName(DC_BAND_K), "K") == 0);
++    TCHECK(strcmp(dc_bandName(DC_BAND_L), "L") == 0);
++    TCHECK(strcmp(dc_bandName(DC_BAND_M), "M") == 0);
++    TCHECK(strcmp(dc_bandName(DC_BAND_N), "N") == 0);
++    TCHECK(strcmp(dc_bandName(DC_BAND_P), "P") == 0);
++    TCHECK(strcmp(dc_bandName(DC_BAND_Q), "Q") == 0);
++    TCHECK(strcmp(dc_bandName(DC_BAND_Q_LOW), "Q") == 0);
++    TCHECK(strcmp(dc_bandName(DC_NOBAND), "-") == 0);
++
++    TCHECK(dc_budget(DC_BAND_K) == MS(3600));
++    TCHECK(dc_budget(DC_BAND_L) == SEC(36));
++    TCHECK(dc_budget(DC_BAND_M) == SEC(36));
++    TCHECK(dc_budget(DC_BAND_N) == MS(3600));
++    TCHECK(dc_budget(DC_BAND_P) == SEC(360));
++    TCHECK(dc_budget(DC_BAND_Q) == SEC(36));
++    TCHECK(dc_budget(DC_BAND_Q_LOW) == USTIME_MAX);
++    TCHECK(dc_budget(DC_NOBAND) == 0);
++
++    // No band, no sending
++    TCHECK(!dc_canTx(0, DC_NOBAND, SEC(10), MS(1)));
++    TCHECK(dc_freesIn(0, DC_NOBAND, SEC(10), MS(1)) == USTIME_MAX);
++    TCHECK(!dc_canTx(MAX_TXUNITS, DC_BAND_L, SEC(10), MS(1)));
++}
++
++
++// --------------------------------------------------------------------------------
++// Concentratord's cases
++// --------------------------------------------------------------------------------
++
++// tracker.rs test_etsi_en_300_220: each case starts empty; every item of an
++// accepted case must be accepted, in order
++static const struct {
++    u1_t ok;
++    u1_t n;
++    struct { u4_t freq; s1_t dbm; ustime_t beg, end; } items[2];
++} ETSI_CASES[] = {
++    { 1, 1, {{ 863000000, 16, MS(0), MS(3600) }} },                       // K - 0.1%
++    { 0, 1, {{ 863000000, 16, MS(0), MS(3601) }} },                       // K - > 0.1%
++    { 1, 1, {{ 868000000, 16, MS(0), MS(36000) }} },                      // M - 1%
++    { 0, 1, {{ 868000000, 16, MS(0), MS(36001) }} },                      // M - >1%
++    { 1, 2, {{ 865000000, 16, MS(0), MS(36000) },
++             { 868000000, 16, MS(36000), MS(72000) }} },                  // L - 1% - M 1%
++    { 0, 1, {{ 920000000, 16, MS(0), MS(1) }} },                          // Invalid freq
++    { 0, 1, {{ 863000000, 17, MS(0), MS(3600) }} },                       // K - invalid tx_power
++    { 1, 1, {{ 863000000, 12, MS(0), MS(3600) }} },                       // K - lower tx_power
++};
++
++static int tryInsert (u1_t txunit, int band, ustime_t beg, ustime_t end) {
++    if( !dc_canTx(txunit, band, beg, end-beg) )
++        return 0;
++    dc_record(txunit, band, beg, end-beg);
++    return 1;
++}
++
++static void test_concentratord () {
++    for( int i=0; i < (int)SIZE_ARRAY(ETSI_CASES); i++ ) {
++        dc_reset();
++        int ok = 1;
++        for( int j=0; j < ETSI_CASES[i].n; j++ ) {
++            int band = dc_band(ETSI_CASES[i].items[j].freq, DBM(ETSI_CASES[i].items[j].dbm));
++            ok &= tryInsert(0, band, ETSI_CASES[i].items[j].beg, ETSI_CASES[i].items[j].end);
++        }
++        TCHECK(ok == ETSI_CASES[i].ok);
++    }
++
++    // dutycycle.rs test_tracker_try_insert, with a 36 s budget (band L).
++    // Cases g and h queue frames ahead of the one inserted. Station counts a
++    // frame only once it is on air, so they don't apply.
++    int L = DC_BAND_L;
++    dc_reset();                                                   // a: empty, fits exactly
++    TCHECK(tryInsert(0, L, SEC(0), SEC(36)));
++    dc_reset();                                                   // b: empty, exceeds
++    TCHECK(!tryInsert(0, L, SEC(0), SEC(37)));
++    dc_reset();                                                   // c: 24 s tracked, fits
++    dc_record(0, L, SEC(0), SEC(12));
++    dc_record(0, L, SEC(20), SEC(12));
++    TCHECK(tryInsert(0, L, SEC(40), SEC(52)));
++    TCHECK(!tryInsert(0, L, SEC(60), SEC(61)));                   // d: 36 s tracked, full
++    TCHECK(!tryInsert(0, L, SEC(3600), SEC(3613)));               // f: 13 s don't fit
++    // e: the frame [3600 s, 3612 s) fits in concentratord, where the frame
++    // [0 s, 12 s) has left the hour. Here all three frames share minute 0,
++    // which stays in the window until the frame ends at 3660 s or later.
++    TCHECK(!tryInsert(0, L, SEC(3600), SEC(3612)));
++    TCHECK(!tryInsert(0, L, SEC(3648)-1, SEC(3660)-1));
++    TCHECK(tryInsert(0, L, SEC(3648), SEC(3660)));
++
++    // dutycycle.rs test_tracker_tracked_duration: an item [3564 s, 3600 s)
++    dc_reset();
++    dc_record(0, L, SEC(3564), SEC(36));
++    TCHECK(dc_used(0, L, SEC(3600)) == SEC(36));                  // a: whole item
++    // b and c cut the item in half. The window can only drop or keep whole
++    // minutes, so the whole item counts: an over-count within one bucket.
++    TCHECK(dc_used(0, L, SEC(3600-18)) == SEC(36));               // b: exact 18 s
++    TCHECK(dc_used(0, L, SEC(3582+3600)) == SEC(36));             // c: exact 18 s
++    TCHECK(dc_used(0, L, SEC(3600+3600)) == 0);                   // the minute has left
++}
++
++
++// --------------------------------------------------------------------------------
++// The window
++// --------------------------------------------------------------------------------
++
++// Fill a band exactly to its budget in n frames, each accepted, then refuse
++// the next frame of 1 us
++static void fill (u1_t txunit, int band, ustime_t start, int n) {
++    ustime_t air = dc_budget(band) / n;
++    TCHECK(air * n == dc_budget(band));
++    ustime_t t = start;
++    for( int i=0; i < n; i++ ) {
++        TCHECK(dc_canTx(txunit, band, t, air));
++        rec(txunit, band, t, air);
++        t += air + MS(10);
++    }
++    TCHECK(dc_used(txunit, band, t) == dc_budget(band));
++    TCHECK(!dc_canTx(txunit, band, t, US(1)));
++}
++
++static void test_window () {
++    // Fill exactly, refuse by 1 us
++    histReset(); fill(0, DC_BAND_K, SEC(10), 3);
++    histReset(); fill(0, DC_BAND_L, SEC(10), 18);
++    histReset(); fill(0, DC_BAND_P, SEC(10), 10);  // 36 s frames, across minutes
++    checkBounds(0, DC_BAND_P, H.lastEnd);
++    checkFreesIn(0, DC_BAND_P, H.lastEnd, US(1));
++
++    // Ageing out: 36 s in L between 10 s and 46 s, all in minute 0. The exact
++    // rule takes a 2 s frame once [10 s, 12 s) has left the hour, at 1h+10s.
++    // The slots wait for all of minute 0 to leave, a bucket later.
++    histReset();
++    for( int i=0; i < 18; i++ )
++        rec(0, DC_BAND_L, SEC(10+2*i), SEC(2));
++    TCHECK(!dc_canTx(0, DC_BAND_L, HOUR+SEC(58)-1, SEC(2)));
++    TCHECK( dc_canTx(0, DC_BAND_L, HOUR+SEC(58),   SEC(2)));
++    TCHECK(refFits(DC_BAND_L, HOUR+SEC(10), SEC(2)));
++    TCHECK(!refFits(DC_BAND_L, HOUR+SEC(10)-1, SEC(2)));
++    TCHECK(dc_freesIn(0, DC_BAND_L, HOUR, SEC(2)) == SEC(58));
++    TCHECK(checkFreesIn(0, DC_BAND_L, SEC(50), SEC(2)) == HOUR+SEC(8));
++
++    // Bands don't share budgets, nor do TX units
++    histReset();
++    fill(0, DC_BAND_L, SEC(10), 2);
++    TCHECK(dc_canTx(0, DC_BAND_M, SEC(100), SEC(36)));
++    TCHECK(dc_canTx(0, DC_BAND_K, SEC(100), MS(3600)));
++    TCHECK(dc_canTx(0, DC_BAND_N, SEC(100), MS(3600)));
++    TCHECK(dc_canTx(0, DC_BAND_P, SEC(100), SEC(360)));
++    TCHECK(dc_canTx(0, DC_BAND_Q, SEC(100), SEC(36)));
++    TCHECK(dc_canTx(1, DC_BAND_L, SEC(100), SEC(36)));
++    dc_record(0, DC_BAND_Q, SEC(100), SEC(36));
++    TCHECK(!dc_canTx(0, DC_BAND_Q, SEC(200), US(1)));
++    TCHECK(dc_canTx(0, DC_BAND_Q_LOW, SEC(200), SEC(600)));       // no limit, own entry
++    TCHECK(dc_freesIn(0, DC_BAND_Q_LOW, SEC(200), SEC(600)) == 0);
++    dc_record(0, DC_BAND_Q_LOW, SEC(200), SEC(600));               // nothing to track
++    TCHECK(dc_used(0, DC_BAND_Q_LOW, SEC(900)) == 0);
++    TCHECK(dc_used(0, DC_BAND_Q, SEC(900)) == SEC(36));
++
++    // A frame across a minute edge is split exactly
++    histReset();
++    rec(0, DC_BAND_M, SEC(59)+MS(500), SEC(1));
++    TCHECK(dc_units[0].us[DC_BAND_M][0] == 500000);
++    TCHECK(dc_units[0].us[DC_BAND_M][1] == 500000);
++    TCHECK(dc_units[0].headMin == 1);
++    // ... and across several
++    rec(0, DC_BAND_M, SEC(119), SEC(122));
++    TCHECK(dc_units[0].us[DC_BAND_M][1] == 1500000);
++    TCHECK(dc_units[0].us[DC_BAND_M][2] == 60000000);
++    TCHECK(dc_units[0].us[DC_BAND_M][3] == 60000000);
++    TCHECK(dc_units[0].us[DC_BAND_M][4] == 1000000);
++    TCHECK(dc_units[0].headMin == 4);
++    TCHECK(dc_used(0, DC_BAND_M, SEC(241)) == SEC(123));
++
++    // A frame that starts before the window and ends inside it counts
++    histReset();
++    rec(0, DC_BAND_P, SEC(50), SEC(20));                           // [50 s, 70 s)
++    TCHECK(refUsed(HOUR+SEC(65)) == SEC(5));
++    TCHECK(dc_used(0, DC_BAND_P, HOUR+SEC(65)) == SEC(10));        // minute 1's share
++    checkBounds(0, DC_BAND_P, HOUR+SEC(65));
++    checkBounds(0, DC_BAND_P, HOUR+SEC(55));                       // both minutes
++
++    // Wide sums: a full ring of full slots, summed and compared in 64 bits
++    dc_reset();
++    dc_units[0].headMin = 100;
++    for( int s=0; s < DC_SLOTS; s++ )
++        dc_units[0].us[DC_BAND_P][s] = 60000000;
++    TCHECK(dc_used(0, DC_BAND_P, 100*MINUTE+SEC(30)) == US(3660000000));
++    TCHECK(!dc_canTx(0, DC_BAND_P, 100*MINUTE+SEC(30), US(1)));
++    TCHECK(sizeof(dc_used(0, 0, 0)) == 8);
++}
++
++
++// The ring holds minutes headMin-60 .. headMin. A window ending before
++// headMin's minute may need minute headMin-61, so it is refused.
++static void test_ringEdge () {
++    histReset();
++    rec(0, DC_BAND_L, 10*MINUTE+SEC(5), SEC(1));
++    TCHECK(dc_units[0].headMin == 10);
++    TCHECK(!dc_canTx(0, DC_BAND_L, 9*MINUTE, SEC(1)));              // ends in minute 9
++    TCHECK(!dc_canTx(0, DC_BAND_L, 10*MINUTE-SEC(1), SEC(1)));      // ends at 10 min
++    TCHECK( dc_canTx(0, DC_BAND_L, 10*MINUTE+1-SEC(1), SEC(1)));    // ends 1 us into minute 10
++    // From before the edge, the first accepted time is the edge itself
++    ustime_t d = checkFreesIn(0, DC_BAND_L, 9*MINUTE, SEC(1));
++    TCHECK(9*MINUTE + d == 10*MINUTE+1-SEC(1));
++
++    // Full in minute 10: past the edge the band stays full until minute 10
++    // leaves the hour
++    histReset();
++    rec(0, DC_BAND_L, 10*MINUTE, SEC(36));
++    d = checkFreesIn(0, DC_BAND_L, 9*MINUTE, SEC(1));
++    TCHECK(9*MINUTE + d == 11*MINUTE+HOUR-SEC(1));
++    for( ustime_t t = 10*MINUTE+1-SEC(1); t < 9*MINUTE+d; t += SEC(37) )
++        TCHECK(!dc_canTx(0, DC_BAND_L, t, SEC(1)));
++    // and the exact rule's earliest fit after the frame, 10 min + 1 h, is
++    // less than one bucket before
++    TCHECK(refFits(DC_BAND_L, 10*MINUTE+HOUR, SEC(1)));
++    TCHECK(!refFits(DC_BAND_L, 10*MINUTE+HOUR-1, SEC(1)));
++    TCHECK(9*MINUTE + d - (10*MINUTE+HOUR) <= MINUTE);
++}
++
++
++// Station's clock starts near zero at boot, so the first hour's windows
++// start before time 0. They must give the exact sum, with no negative minute
++// or slot index.
++static void test_earlyUptime () {
++    histReset();
++    TCHECK(dc_used(0, DC_BAND_L, 0) == 0);
++    TCHECK(dc_canTx(0, DC_BAND_L, 0, 0));
++    dc_record(0, DC_BAND_L, 0, 0);                                 // zero airtime records nothing
++    TCHECK(dc_units[0].headMin == 0);
++    TCHECK(maxSlot(0) == 0);
++    TCHECK(dc_used(0, DC_BAND_L, 1) == 0);
++
++    static const ustime_t ends[][2] = {   // a 1 us frame ending at, then a window ending at
++        { 1,           1           },
++        { 59999999,    59999999    },
++        { 60000000,    60000000    },     // the minute 0/1 edge
++        { 60000001,    60000001    },
++        { 30*MINUTE,   30*MINUTE   },
++        { HOUR-1,      HOUR-1      },
++        { HOUR-1,      HOUR        },
++    };
++    for( int i=0; i < (int)SIZE_ARRAY(ends); i++ ) {
++        if( ends[i][0] > H.lastEnd )
++            rec(0, DC_BAND_L, ends[i][0]-1, US(1));
++        TCHECK(dc_used(0, DC_BAND_L, ends[i][1]) == refUsed(ends[i][1]));
++        checkBounds(0, DC_BAND_L, ends[i][1]);
++    }
++    TCHECK(dc_used(0, DC_BAND_L, HOUR) == US(6));
++    // Past the first hour the window no longer starts at 0: the frame at
++    // [0, 1 us) has left it, but its minute hasn't, so it is one slot over
++    TCHECK(refUsed(HOUR+1) == US(5));
++    TCHECK(dc_used(0, DC_BAND_L, HOUR+1) == US(6));
++    checkBounds(0, DC_BAND_L, HOUR+1);
++
++    // Full in the first minute, then the earliest fit
++    histReset();
++    rec(0, DC_BAND_L, 0, SEC(36));
++    TCHECK(checkFreesIn(0, DC_BAND_L, 2*MINUTE, SEC(1)) == HOUR+SEC(59)-2*MINUTE);
++}
++
++
++// --------------------------------------------------------------------------------
++// Against the reference, at scale
++// --------------------------------------------------------------------------------
++
++// Exact airtime of periodic frames [i*period, i*period+air), i < n, in the
++// hour ending at end
++static ustime_t periodicRef (ustime_t period, ustime_t air, sL_t n, ustime_t end) {
++    ustime_t wbeg = end - HOUR;
++    if( wbeg < 0 ) wbeg = 0;
++    sL_t i = (wbeg - air) / period;
++    if( i < 0 ) i = 0;
++    ustime_t sum = 0;
++    for( ; i < n && i*period < end; i++ )
++        sum += overlap(i*period, i*period+air, wbeg, end);
++    return sum;
++}
++
++// Two hours of frames with a fixed gap, from time 0, recorded whatever the
++// budget, as under nodc. At the end of every minute, and 37 s past it, the
++// slots are checked against the exact sum.
++static void stress (const char* what, ustime_t air, ustime_t gap, int band) {
++    dc_reset();
++    ustime_t period = air + gap;
++    ustime_t worst = 0;
++    sL_t n = 0;
++    for( int k=1; k <= 120; k++ ) {
++        for( int phase=0; phase < 2; phase++ ) {
++            ustime_t end = k*MINUTE + (phase ? SEC(37) : 0);
++            while( n*period + air <= end ) {
++                dc_record(0, band, n*period, air);
++                n += 1;
++            }
++            ustime_t used = dc_used(0, band, end);
++            ustime_t ref  = periodicRef(period, air, n, end);
++            TCHECK(used >= ref);
++            TCHECK(used - ref <= oldestSlot(0, band, end));
++            TCHECK(maxSlot(0) <= 60000000);
++            if( used - ref > worst )
++                worst = used - ref;
++        }
++    }
++    fprintf(stderr, "dutycycle: %s, %lld frames in 2h: worst excess %lld us, largest slot %u us\n",
++            what, (long long)n, (long long)worst, maxSlot(0));
++    if( gap == 0 )
++        TCHECK(maxSlot(0) == 60000000);
++}
++
++
++static u4_t rndState;
++
++static u4_t rnd () {   // xorshift32: the same sequence on every target
++    rndState ^= rndState << 13;
++    rndState ^= rndState >> 17;
++    rndState ^= rndState << 5;
++    return rndState;
++}
++
++static ustime_t rndRange (ustime_t lo, ustime_t hi) {   // [lo, hi]
++    uL_t r = ((uL_t)rnd() << 32) | rnd();
++    return lo + (ustime_t)(r % (uL_t)(hi - lo + 1));
++}
++
++// Random histories over two to three hours: short and long frames, frames
++// starting or ending on a minute edge, back to back or far apart. Queries
++// start once the last frame has ended, as the scheduler's do, and their
++// window starts on the edges of frames and minutes, where the oldest slot is
++// most likely to stick out.
++static void test_adversarial () {
++    static const s1_t bands[] = { DC_BAND_N, DC_BAND_L, DC_BAND_P };
++    rndState = 0x5EED0005;
++    int queries = 0;
++    for( int h=0; h < 150; h++ ) {
++        int band = bands[h % 3];
++        histReset();
++        ustime_t t = rnd() % 4 == 0 ? 0 : rndRange(0, 3*HOUR);
++        int nframes = 5 + rnd() % 40;
++        for( int i=0; i < nframes; i++ ) {
++            ustime_t air;
++            switch( rnd() % 4 ) {
++            case 0:  air = rndRange(1, MS(5));       break;   // FSK-short
++            case 1:  air = rndRange(MS(36), SEC(3)); break;   // one or two minutes
++            case 2:  air = rndRange(SEC(55), SEC(65)); break; // straddles at least one edge
++            default: air = rndRange(SEC(1), SEC(200)); break; // several minutes
++            }
++            switch( rnd() % 4 ) {
++            case 0:  t = (t/MINUTE + 1) * MINUTE; break;                   // start on an edge
++            case 1:  t = (t/MINUTE + 1 + rnd()%3) * MINUTE - air; break;   // end on an edge
++            case 2:  break;                                                 // back to back
++            default: t += rndRange(MS(10), 20*MINUTE); break;
++            }
++            if( t < H.lastEnd )
++                t = H.lastEnd;
++            rec(0, band, t, air);
++            t += air;
++        }
++        for( int q=0; q < 12; q++ ) {
++            // Choose where the window starts: an edge of a frame or a minute,
++            // nudged by -1, 0 or +1 us, or anywhere
++            const frame_t* f = &H.f[rnd() % H.n];
++            ustime_t wbeg;
++            switch( rnd() % 5 ) {
++            case 0:  wbeg = f->beg; break;
++            case 1:  wbeg = f->beg + f->air; break;
++            case 2:  wbeg = (f->beg/MINUTE) * MINUTE; break;
++            case 3:  wbeg = (f->beg/MINUTE + 1) * MINUTE; break;
++            default: wbeg = rndRange(0, H.lastEnd); break;
++            }
++            wbeg += (ustime_t)(rnd() % 3) - 1;
++            ustime_t air = rnd() % 2 ? rndRange(1, MS(50)) : rndRange(1, dc_budget(band));
++            ustime_t txtime = wbeg + HOUR - air;
++            if( txtime < H.lastEnd )
++                txtime = H.lastEnd + rndRange(0, MINUTE);
++            checkBounds(0, band, txtime + air);
++            checkFreesIn(0, band, txtime, air);
++            queries += 1;
++        }
++        // A frame longer than the whole budget never fits
++        TCHECK(checkFreesIn(0, band, H.lastEnd, dc_budget(band)+1) == USTIME_MAX);
++    }
++    fprintf(stderr, "dutycycle: 150 random histories, %d queries against the exact reference\n", queries);
++}
++
++
++// --------------------------------------------------------------------------------
++
++void selftest_dutycycle () {
++    // The memory stated for the window. It must not drift on any target.
++    TCHECK(sizeof(dc_unit_t) == 1468);
++
++    test_bands();
++    test_concentratord();
++    test_window();
++    test_ringEdge();
++    test_earlyUptime();
++
++    // Recorded while nodc is on, judged once it is off: four 20-byte SF12
++    // frames in N are 5.3 s, past its 3.6 s budget
++    histReset();
++    ustime_t air = s2e_calcDnAirTime(rps_make(SF12, BW125), 20, 0, 0);
++    TCHECK(air == 1318996);
++    for( int i=0; i < 4; i++ )
++        rec(0, DC_BAND_N, SEC(10) + i*SEC(5), air);
++    TCHECK(!dc_canTx(0, DC_BAND_N, SEC(40), air));
++    TCHECK(checkFreesIn(0, DC_BAND_N, SEC(40), air) == HOUR+MINUTE-SEC(40)-air);
++    TCHECK(checkFreesIn(0, DC_BAND_N, SEC(40), SEC(9)+MS(200)) == USTIME_MAX);
++
++    ustime_t sf7 = s2e_calcDnAirTime(rps_make(SF7, BW125), 8, 0, 0);
++    ustime_t fsk = s2e_calcDnAirTime(RPS_FSK, 12, 0, 0);
++    ustime_t sf12 = s2e_calcDnAirTime(rps_make(SF12, BW125), 51, 0, 0);
++    TCHECK(sf7 == 36096 && fsk == 3680 && sf12 == 2302099);
++    stress("8-byte SF7 at 10 ms gaps", sf7, MS(10), DC_BAND_M);
++    stress("12-byte FSK at 10 ms gaps", fsk, MS(10), DC_BAND_M);
++    stress("51-byte SF12 back to back", sf12, 0, DC_BAND_P);
++
++    test_adversarial();
++
++    // A port may point the window at its own storage
++    static dc_unit_t other[MAX_TXUNITS];
++    dc_unit_t* saved = dc_units;
++    dc_units = other;
++    dc_record(1, DC_BAND_L, SEC(10), SEC(1));
++    TCHECK(other[1].us[DC_BAND_L][0] == 1000000);
++    dc_reset();
++    TCHECK(other[1].us[DC_BAND_L][0] == 0);
++    dc_units = saved;
++
++    dc_reset();
++}
+diff --git a/src/selftests.c b/src/selftests.c
+index fbcffe6..c30225b 100644
+--- a/src/selftests.c
++++ b/src/selftests.c
+@@ -45,6 +45,7 @@ static void (*const selftest_fns[])() = {
+     selftest_ujenc,
+     selftest_xprintf,
+     selftest_fs,
++    selftest_dutycycle,
+     NULL
+ };
+ 
+diff --git a/src/selftests.h b/src/selftests.h
+index db448ab..c5b028d 100644
+--- a/src/selftests.h
++++ b/src/selftests.h
+@@ -49,6 +49,7 @@ extern void selftest_ujdec ();
+ extern void selftest_ujenc ();
+ extern void selftest_xprintf ();
+ extern void selftest_fs ();
++extern void selftest_dutycycle ();
+ 
+ void selftest_fail (const char* expr, const char* file, int line);
+ void selftests ();
