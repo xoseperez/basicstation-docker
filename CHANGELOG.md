@@ -1,5 +1,22 @@
 # Changelog
 
+## 3.1.0 (2026-12-01)
+
+* EU868 duty cycle is tracked per band (ETSI K to Q) as airtime over the last hour
+* EU868 downlinks outside every band are refused, also with `DISABLE_DUTY_CYCLE_CHECK=1`
+* The EU868 duty-cycle record is kept across reconnects to the LNS
+* Time sync and Class A downlinks recover when a radio slave restarts
+* SX1301 concentrators on SPI wait up to 5 s for their reset script
+* CoreCell concentrators compensate RSSI with their temperature sensor (STTS751 or the USB MCU), or 30 °C without one
+* Pending downlinks can no longer be corrupted when a shorter one ahead of them is freed
+* A failed TLS handshake is logged with mbedTLS's error, not only a failed server certificate
+* CUPS accepts keys whose DER length uses the one-byte long form, such as PKCS#8 P-256 keys
+* DER keys in the config folder are read at their exact length
+* Downlinks with `nocca` in KR920 and AS923-1 no longer stop station (not tested on hardware)
+* The `Dev/test settings` log line shows `device_mode`
+* The `trigger count not ticking` error shows the right `dxc`
+* The slave-kill log line names the PID and the slave index the right way round
+
 ## 3.0.0 (2026-11-23)
 
 * **Breaking for images built on top of this one:** the base image is now Alpine Linux 3.24 (musl) instead of Debian 12, so use `apk` instead of `apt-get`, and glibc binaries don't run
